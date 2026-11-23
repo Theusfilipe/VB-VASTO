@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64">
+  <title>Grass</title>
+  <g stroke="#365d40" stroke-width="2.2" stroke-linejoin="round">
+    <path fill="#75a46e" d="M27 55C25 38 19 20 11 12c13 4 22 17 25 31 2-12 9-23 20-27-7 12-12 25-13 39Z"/>
+    <path fill="#98bf78" d="M27 55C19 51 13 39 4 31c10 1 20 8 25 15C25 31 28 14 36 5c-1 13 0 24 3 37 5-6 12-11 21-13-8 7-14 16-17 25-5 3-11 3-16 1Z"/>
+  </g>
+  <path fill="none" stroke="#598455" stroke-width="2" stroke-linecap="round" d="M32 29c-1 8 0 15 2 22"/>
+</svg>

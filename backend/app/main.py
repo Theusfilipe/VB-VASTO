@@ -3,21 +3,33 @@ import importlib.util
 import json
 import os
 import tempfile
+from dataclasses import asdict
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import AsyncIterator
+from typing import AsyncIterator, Literal
+from uuid import UUID
 
 from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
 from fastapi import Request
 from fastapi.middleware.cors import CORSMiddleware
 
+from adaptive_ai.environments.rabbit_survival.config import (
+    BrainConfig,
+    EnvironmentConfig,
+    RabbitPhysiologyConfig,
+)
 from backend.app.manager import SNAPSHOT_RATE, SimulationManager
 from backend.app.schemas import (
+    BrainConfigSchema,
+    BrainNeuron,
+    BrainSnapshot,
+    EnvironmentConfigSchema,
     MetabolismConfigSchema,
     OperationResult,
     PolicyCatalog,
     PolicyNameRequest,
     PolicyRequest,
+    RabbitPhysiologyConfigSchema,
     ResetRequest,
     SimulationConfig,
     SimulationSnapshot,
@@ -57,6 +69,32 @@ async def get_state(request: Request) -> SimulationSnapshot:
     return await manager_from(request).snapshot()
 
 
+@app.get("/simulation/agents/{agent_id}/brain", response_model=BrainSnapshot)
+async def get_brain(agent_id: UUID, request: Request) -> BrainSnapshot:
+    try:
+        return await manager_from(request).brain_snapshot(agent_id)
+    except LookupError as error:
+        raise HTTPException(status_code=404, detail=str(error)) from error
+    except RuntimeError as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
+
+
+@app.get(
+    "/simulation/agents/{agent_id}/brain/neurons/{branch}/{layer_index}/{neuron_index}",
+    response_model=BrainNeuron,
+)
+async def get_brain_neuron(
+    agent_id: UUID, branch: Literal["actor", "critic"], layer_index: int, neuron_index: int,
+    request: Request,
+) -> BrainNeuron:
+    try:
+        return await manager_from(request).brain_neuron(agent_id, branch, layer_index, neuron_index)
+    except LookupError as error:
+        raise HTTPException(status_code=404, detail=str(error)) from error
+    except RuntimeError as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
+
+
 @app.get("/simulation/config", response_model=SimulationConfig)
 async def get_config(request: Request) -> SimulationConfig:
     return SimulationConfig.model_validate(await manager_from(request).configuration())
@@ -71,6 +109,80 @@ async def update_metabolism(body: MetabolismConfigSchema, request: Request) -> M
     except ValueError as error:
         raise HTTPException(status_code=422, detail=str(error)) from error
     return MetabolismConfigSchema.model_validate(updated, from_attributes=True)
+
+
+@app.patch("/simulation/config/environment", response_model=SimulationConfig)
+async def update_environment(
+    body: EnvironmentConfigSchema, request: Request,
+) -> SimulationConfig:
+    try:
+        updated = await manager_from(request).update_environment(
+            body.model_dump(exclude_unset=True),
+        )
+    except RuntimeError as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
+    except ValueError as error:
+        raise HTTPException(status_code=422, detail=str(error)) from error
+    return SimulationConfig.model_validate(updated)
+
+
+@app.post("/simulation/config/environment/reset", response_model=SimulationConfig)
+async def reset_environment(request: Request) -> SimulationConfig:
+    try:
+        updated = await manager_from(request).update_environment(asdict(EnvironmentConfig()))
+    except RuntimeError as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
+    return SimulationConfig.model_validate(updated)
+
+
+@app.patch("/simulation/config/physiology", response_model=SimulationConfig)
+async def update_physiology(
+    body: RabbitPhysiologyConfigSchema, request: Request,
+) -> SimulationConfig:
+    try:
+        updated = await manager_from(request).update_physiology(
+            body.model_dump(exclude_unset=True),
+        )
+    except RuntimeError as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
+    except ValueError as error:
+        raise HTTPException(status_code=422, detail=str(error)) from error
+    return SimulationConfig.model_validate(updated)
+
+
+@app.post("/simulation/config/physiology/reset", response_model=SimulationConfig)
+async def reset_physiology(request: Request) -> SimulationConfig:
+    try:
+        updated = await manager_from(request).update_physiology(asdict(RabbitPhysiologyConfig()))
+    except RuntimeError as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
+    return SimulationConfig.model_validate(updated)
+
+
+@app.patch("/simulation/config/brain", response_model=SimulationConfig)
+async def update_brain(
+    body: BrainConfigSchema, request: Request, unload_policy: bool = False,
+) -> SimulationConfig:
+    try:
+        updated = await manager_from(request).update_brain(
+            body.model_dump(exclude_unset=True), unload_policy=unload_policy,
+        )
+    except RuntimeError as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
+    except ValueError as error:
+        raise HTTPException(status_code=422, detail=str(error)) from error
+    return SimulationConfig.model_validate(updated)
+
+
+@app.post("/simulation/config/brain/reset", response_model=SimulationConfig)
+async def reset_brain(request: Request, unload_policy: bool = False) -> SimulationConfig:
+    try:
+        updated = await manager_from(request).update_brain(
+            asdict(BrainConfig()), unload_policy=unload_policy,
+        )
+    except RuntimeError as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
+    return SimulationConfig.model_validate(updated)
 
 
 @app.post("/simulation/config/metabolism/reset", response_model=MetabolismConfigSchema)
@@ -181,6 +293,37 @@ def save_policy_name(root: Path, model_name: str, display_name: str) -> None:
             os.unlink(temporary_path)
 
 
+def policy_catalog_names(root: Path, policies: tuple[str, ...]) -> dict[str, str]:
+    explicit_names = read_policy_names(root)
+    names: dict[str, str] = {}
+    run_names: dict[Path, str | None] = {}
+    for policy in policies:
+        if policy in explicit_names:
+            names[policy] = explicit_names[policy]
+            continue
+        checkpoint = root / policy
+        run = checkpoint.parent
+        if run not in run_names:
+            name_path = (run / "training-name.txt").resolve()
+            if not name_path.is_relative_to(root):
+                raise HTTPException(status_code=503, detail="Training name file must be inside the models directory")
+            try:
+                name = name_path.read_text(encoding="utf-8").strip() if name_path.exists() else None
+            except (OSError, UnicodeError) as error:
+                raise HTTPException(status_code=503, detail=f"Could not read training name: {error}") from error
+            if name is not None and not 1 <= len(name) <= 80:
+                raise HTTPException(status_code=503, detail="Training name must contain 1 to 80 characters")
+            run_names[run] = name
+        name = run_names[run]
+        if name is not None:
+            if checkpoint.name == "ppo_final.zip":
+                names[policy] = name
+            else:
+                suffix = f" · {checkpoint.stem}"[:79]
+                names[policy] = f"{name[:80 - len(suffix)]}{suffix}"
+    return names
+
+
 @app.get("/simulation/policies", response_model=PolicyCatalog)
 async def list_policies() -> PolicyCatalog:
     models_directory = os.getenv("ADAPTIVE_AI_MODELS_DIR")
@@ -190,11 +333,11 @@ async def list_policies() -> PolicyCatalog:
     if root.exists() and not root.is_dir():
         raise HTTPException(status_code=503, detail="ADAPTIVE_AI_MODELS_DIR must be a directory")
     policies = await asyncio.to_thread(discover_policies, root)
-    names = await asyncio.to_thread(read_policy_names, root)
+    names = await asyncio.to_thread(policy_catalog_names, root, policies)
     return PolicyCatalog(
         configured=True,
         policies=policies,
-        names={policy: names[policy] for policy in policies if policy in names},
+        names=names,
     )
 
 
@@ -208,11 +351,11 @@ async def set_policy_name(body: PolicyNameRequest) -> PolicyCatalog:
         raise HTTPException(status_code=404, detail="Policy and its config.json must be in ADAPTIVE_AI_MODELS_DIR")
     await asyncio.to_thread(save_policy_name, root, body.model_name, body.display_name)
     policies = await asyncio.to_thread(discover_policies, root)
-    names = await asyncio.to_thread(read_policy_names, root)
+    names = await asyncio.to_thread(policy_catalog_names, root, policies)
     return PolicyCatalog(
         configured=True,
         policies=policies,
-        names={policy: names[policy] for policy in policies if policy in names},
+        names=names,
     )
 
 
@@ -233,6 +376,14 @@ async def load_policy(body: PolicyRequest, request: Request) -> SimulationSnapsh
         raise HTTPException(status_code=503, detail="Install the learning extra to load PPO policies") from error
     except (OSError, ValueError, TypeError) as error:
         raise HTTPException(status_code=400, detail=str(error)) from error
+
+
+@app.post("/simulation/policy/unload", response_model=SimulationSnapshot)
+async def unload_policy(request: Request) -> SimulationSnapshot:
+    try:
+        return await manager_from(request).unload_policy()
+    except RuntimeError as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
 
 
 def remove_policy_checkpoint(root: Path, model_name: str) -> None:
@@ -273,6 +424,7 @@ async def start_live_training(body: TrainingRequest, request: Request) -> Simula
         return await manager_from(request).start_live_training(
             body.total_steps, body.seed, root,
             total_episodes=body.total_episodes, max_episode_steps=body.max_episode_steps,
+            display_name=body.display_name,
         )
     except RuntimeError as error:
         raise HTTPException(status_code=409, detail=str(error)) from error

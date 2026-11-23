@@ -4,6 +4,8 @@ from pathlib import Path
 from typing import Any
 
 from gymnasium import Env
+
+from adaptive_ai.environments.rabbit_survival.config import BrainConfig
 from stable_baselines3 import PPO
 from stable_baselines3.common.callbacks import BaseCallback, CallbackList, StopTrainingOnMaxEpisodes
 from stable_baselines3.common.env_checker import check_env as check_sb3
@@ -91,14 +93,21 @@ def train_ppo(
     snapshot_callback: SnapshotCallback | None = None,
     stop_file: Path | None = None,
     total_episodes: int | None = None,
+    brain_config: BrainConfig | None = None,
 ) -> Path:
     """Train on a numerical Gymnasium environment. The caller owns its lifecycle."""
     check_sb3(env, skip_render_check=True)
     monitored = Monitor(env, str(output), info_keywords=episode_metrics)
     try:
         if resume is None:
+            brain = brain_config or BrainConfig()
             model = PPO("MlpPolicy", monitored, seed=seed, device="cpu",
-                        n_steps=512, batch_size=64, gamma=0.995, ent_coef=0.01)
+                        learning_rate=brain.learning_rate, n_steps=brain.n_steps,
+                        batch_size=brain.batch_size, gamma=brain.gamma,
+                        ent_coef=brain.ent_coef, n_epochs=brain.n_epochs,
+                        gae_lambda=brain.gae_lambda, clip_range=brain.clip_range,
+                        vf_coef=brain.vf_coef, max_grad_norm=brain.max_grad_norm,
+                        target_kl=brain.target_kl)
         else:
             model = PPO.load(resume, env=monitored, device="cpu", seed=seed)
         logger = configure(str(output), ["stdout", "csv"])

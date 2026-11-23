@@ -9,6 +9,7 @@ import pytest
 
 from adaptive_ai.environments.rabbit_survival import RabbitSurvivalConfig, RabbitSurvivalEnv
 from adaptive_ai.environments.rabbit_survival.actions import Action
+from adaptive_ai.environments.rabbit_survival.config import BrainConfig
 from adaptive_ai.environments.rabbit_survival.run_config import read_config, write_config
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -58,11 +59,39 @@ def test_live_training_episode_budget(tmp_path: Path, monkeypatch: pytest.Monkey
 def test_invalid_config_fails_at_load(tmp_path: Path) -> None:
     config_path = tmp_path / "config.json"
     config_path.write_text('{"perception_radius": 1.5}', encoding="utf-8")
-    with pytest.raises(ValueError, match="must be integers"):
+    with pytest.raises(ValueError, match="Perception radius"):
         read_config(config_path)
     config_path.write_text("[]", encoding="utf-8")
     with pytest.raises(ValueError, match="must be a JSON object"):
         read_config(config_path)
+
+
+@pytest.mark.parametrize("changes", [
+    {"n_epochs": 0}, {"gae_lambda": float("nan")}, {"clip_range": 0},
+    {"vf_coef": -1}, {"max_grad_norm": float("inf")}, {"target_kl": 0},
+    {"batch_size": 1}, {"n_steps": 1},
+])
+def test_invalid_ppo_hyperparameters_are_rejected(changes: dict[str, float]) -> None:
+    from dataclasses import replace
+
+    with pytest.raises(ValueError):
+        replace(BrainConfig(), **changes)
+
+
+def test_legacy_flat_config_migrates_to_separate_sections(tmp_path: Path) -> None:
+    config_path = tmp_path / "legacy.json"
+    config_path.write_text(
+        '{"width": 6, "height": 4, "resource_density": 0.5, '
+        '"regeneration_probability": 0.1, "perception_radius": 2, '
+        '"metabolism": {"max_energy": 40}}',
+        encoding="utf-8",
+    )
+    config = read_config(config_path)
+    assert config.environment.width == 6
+    assert config.environment.height == 4
+    assert config.environment.food_spawn_rate == 0.1
+    assert config.brain.perception_radius == 2
+    assert config.physiology.metabolism.max_energy == 40
 
 
 def test_rgb_array_is_optional_and_tracks_state() -> None:
@@ -93,7 +122,12 @@ def test_train_evaluate_and_resume(tmp_path: Path) -> None:
         assert result.returncode == 0, result.stdout + result.stderr
         return result.stdout
 
-    config = RabbitSurvivalConfig(max_episode_steps=1, perception_radius=2)
+    brain = BrainConfig(
+        perception_radius=2, learning_rate=0.0002, gamma=0.98,
+        n_epochs=2, gae_lambda=0.9, clip_range=0.15, ent_coef=0.03,
+        vf_coef=0.7, max_grad_norm=0.8, target_kl=0.04,
+    )
+    config = RabbitSurvivalConfig(max_episode_steps=1, brain=brain)
     source = tmp_path / "custom.json"
     write_config(source, config)
     trained = tmp_path / "trained"
@@ -112,7 +146,14 @@ def test_train_evaluate_and_resume(tmp_path: Path) -> None:
         assert {"food_eaten", "move_steps", "sleep_steps"} <= row.keys()
 
     checkpoint = trained / "ppo_512_steps.zip"
-    assert sb3.PPO.load(checkpoint, device="cpu")._n_updates > 0
+    model = sb3.PPO.load(checkpoint, device="cpu")
+    assert model._n_updates > 0
+    for name in (
+        "learning_rate", "gamma", "n_steps", "batch_size", "ent_coef",
+        "n_epochs", "gae_lambda", "vf_coef", "max_grad_norm", "target_kl",
+    ):
+        assert getattr(model, name) == getattr(brain, name)
+    assert model.clip_range(1) == brain.clip_range
     before = checkpoint.read_bytes()
     evaluation = run("evaluate.py", checkpoint, "--episodes", "2")
     assert "4294967296" in evaluation and "4294967297" in evaluation
@@ -122,4 +163,8 @@ def test_train_evaluate_and_resume(tmp_path: Path) -> None:
     resumed = tmp_path / "resumed"
     run("train.py", "--steps", "512", "--output", resumed, "--resume", checkpoint)
     assert read_config(resumed / "config.json") == config
-    assert sb3.PPO.load(resumed / "ppo_final.zip", device="cpu").num_timesteps == 1024
+    resumed_model = sb3.PPO.load(resumed / "ppo_final.zip", device="cpu")
+    assert resumed_model.num_timesteps == 1024
+    assert resumed_model.n_epochs == brain.n_epochs
+    assert resumed_model.target_kl == brain.target_kl
+    assert resumed_model.clip_range(1) == brain.clip_range

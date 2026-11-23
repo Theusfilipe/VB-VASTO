@@ -36,7 +36,7 @@ def snapshot_from_env(
         inventory=len(rabbit.inventory),
         inventory_capacity=rabbit.inventory_capacity,
         current_action=env.last_action,
-        perception_radius=env.config.perception_radius,
+        perception_radius=env.config.brain.perception_radius,
         age=rabbit.age,
         alive=rabbit.alive,
     )
@@ -47,7 +47,10 @@ def snapshot_from_env(
         if isinstance(resource, PlantFiber)
     )
     return SimulationSnapshot(
-        dimensions=WorldDimensions(width=env.config.width, height=env.config.height),
+        dimensions=WorldDimensions(
+            width=env.config.environment.width,
+            height=env.config.environment.height,
+        ),
         simulation_step=rabbit.age,
         episode=episode,
         status="running" if running else "paused",

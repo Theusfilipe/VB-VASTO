@@ -1,4 +1,7 @@
+import importlib.util
 import time
+from math import ceil
+from uuid import uuid4
 
 from fastapi.testclient import TestClient
 import pytest
@@ -17,10 +20,11 @@ def test_snapshot_controls_and_shared_websocket_state() -> None:
         assert snapshot["dimensions"] == {"width": 5, "height": 5}
         assert len(snapshot["agents"]) == 1
         assert snapshot["resources"]
-        assert client.get("/simulation/config").json()["metabolism"]["max_energy"] == 36
+        assert client.get("/simulation/config").json()["physiology"]["metabolism"]["max_energy"] == 36
 
-        assert client.post("/simulation/speed", json={"speed": 5}).json()["speed"] == 5
-        assert client.post("/simulation/speed", json={"speed": 3}).status_code == 422
+        for speed in (1, 2, 3, 5, 10, 20, 50):
+            assert client.post("/simulation/speed", json={"speed": speed}).json()["speed"] == speed
+        assert client.post("/simulation/speed", json={"speed": 4}).status_code == 422
         assert client.post("/simulation/start").json()["status"] == "running"
         assert client.post("/simulation/step", json={"action": 0}).status_code == 409
         assert client.post("/simulation/pause").json()["status"] == "paused"
@@ -51,6 +55,7 @@ def test_snapshot_controls_and_shared_websocket_state() -> None:
 def test_running_simulation_advances_independently_of_websocket_clients() -> None:
     with TestClient(app) as client:
         client.post("/simulation/reset", json={"seed": 9})
+        client.post("/simulation/speed", json={"speed": 10})
         client.post("/simulation/start")
         first = client.get("/simulation/state").json()["simulation_step"]
         with client.websocket_connect("/ws/simulation") as websocket:
@@ -61,6 +66,19 @@ def test_running_simulation_advances_independently_of_websocket_clients() -> Non
         paused = client.post("/simulation/pause").json()
         step = paused["simulation_step"]
         assert client.get("/simulation/state").json()["simulation_step"] == step
+
+
+def test_simulation_speed_changes_step_rate() -> None:
+    with TestClient(app) as client:
+        client.post("/simulation/start")
+        time.sleep(1.15)
+        slow = client.get("/simulation/state").json()["simulation_step"]
+        assert 2 <= slow <= 3
+
+        assert client.post("/simulation/speed", json={"speed": 5}).status_code == 200
+        time.sleep(0.65)
+        fast = client.post("/simulation/pause").json()["simulation_step"]
+        assert fast - slow >= 4
 
 
 def test_episode_metrics_are_emitted_from_completed_simulation() -> None:
@@ -95,6 +113,107 @@ def test_snapshot_is_immutable() -> None:
             raise AssertionError("agent snapshots must be immutable")
 
 
+def test_brain_inspector_reports_real_activations_without_changing_policy(tmp_path, monkeypatch) -> None:
+    pytest.importorskip("stable_baselines3")
+    import torch
+    from stable_baselines3 import PPO
+
+    from adaptive_ai.environments.rabbit_survival.run_config import write_config
+
+    monkeypatch.setenv("ADAPTIVE_AI_MODELS_DIR", str(tmp_path))
+    with TestClient(app) as client:
+        manager = client.app.state.simulation
+        model = PPO(
+            "MlpPolicy", manager.env, n_steps=16, batch_size=8,
+            policy_kwargs={"net_arch": {"pi": [3, 4], "vf": [5]}},
+            seed=17, device="cpu",
+        )
+        model.save(tmp_path / "brain.zip")
+        write_config(tmp_path / "config.json", manager.config)
+        loaded = client.post("/simulation/policy", json={"model_name": "brain.zip"})
+        assert loaded.status_code == 200, loaded.text
+        agent_id = loaded.json()["agents"][0]["identifier"]
+        model = manager.policy
+        policy = model.policy
+        observation = manager.observation.copy()
+        obs_tensor, _ = policy.obs_to_tensor(observation)
+        policy.set_training_mode(False)
+        with torch.no_grad():
+            features = policy.extract_features(obs_tensor)
+            actor_first = policy.mlp_extractor.policy_net[:2](features)
+            actor_second = policy.mlp_extractor.policy_net[2:](actor_first)
+            critic_first = policy.mlp_extractor.value_net(features)
+            logits = policy.action_net(actor_second)
+            value = policy.value_net(critic_first)
+            probabilities = policy.get_distribution(obs_tensor).distribution.probs
+        expected_action = int(model.predict(observation, deterministic=True)[0])
+        policy.set_training_mode(True)
+        modes = [module.training for module in policy.modules()]
+        weights = {name: tensor.clone() for name, tensor in policy.state_dict().items()}
+        rng = torch.get_rng_state().clone()
+        before = client.get("/simulation/state").json()
+
+        response = client.get(f"/simulation/agents/{agent_id}/brain")
+        assert response.status_code == 200, response.text
+        brain = response.json()
+        assert brain["agent_id"] == agent_id
+        assert brain["episode"] == before["episode"]
+        assert brain["simulation_step"] == before["simulation_step"]
+        assert [item["value"] for item in brain["inputs"]] == approx(observation.tolist())
+        assert brain["inputs"][0]["label"] == "Energy fraction"
+        assert len(brain["inputs"]) == 12
+        assert [len(layer["activations"]) for layer in brain["actor"]] == [3, 4, 8]
+        assert [len(layer["activations"]) for layer in brain["critic"]] == [5, 1]
+        assert brain["actor"][0]["activations"] == approx(actor_first[0].tolist())
+        assert brain["actor"][1]["activations"] == approx(actor_second[0].tolist())
+        assert brain["actor"][2]["activations"] == approx(logits[0].tolist())
+        assert brain["critic"][0]["activations"] == approx(critic_first[0].tolist())
+        assert brain["value"] == approx(value.item())
+        assert [item["probability"] for item in brain["actions"]] == approx(probabilities[0].tolist())
+        assert brain["selected_action"] == expected_action
+
+        neuron = client.get(f"/simulation/agents/{agent_id}/brain/neurons/actor/0/1")
+        assert neuron.status_code == 200, neuron.text
+        neuron = neuron.json()
+        assert neuron["agent_id"] == agent_id
+        assert neuron["policy_name"] == brain["policy_name"]
+        assert neuron["episode"] == brain["episode"]
+        linear = policy.mlp_extractor.policy_net[0]
+        expected_weights = linear.weight[1].detach()
+        expected_indices = torch.topk(expected_weights.abs(), 5).indices.tolist()
+        assert neuron["bias"] == approx(linear.bias[1].item())
+        assert [item["input_index"] for item in neuron["strongest_inputs"]] == expected_indices
+        assert [item["weight"] for item in neuron["strongest_inputs"]] == approx(
+            expected_weights[expected_indices].tolist(),
+        )
+        assert client.get(f"/simulation/agents/{agent_id}/brain/neurons/critic/1/1").status_code == 404
+        assert client.get(f"/simulation/agents/{agent_id}/brain/neurons/actor/-1/0").status_code == 404
+        assert [module.training for module in policy.modules()] == modes
+        assert all(torch.equal(weights[name], tensor) for name, tensor in policy.state_dict().items())
+        assert torch.equal(torch.get_rng_state(), rng)
+        assert client.get("/simulation/state").json() == before
+
+
+def test_brain_inspector_unavailable_states_are_explicit() -> None:
+    with TestClient(app) as client:
+        manager = client.app.state.simulation
+        agent_id = str(manager.env.rabbit.identifier)
+        path = f"/simulation/agents/{agent_id}/brain"
+        assert client.get(path).status_code == 409
+        assert "No policy" in client.get(path).json()["detail"]
+        assert client.get(f"/simulation/agents/{uuid4()}/brain").status_code == 404
+
+        if importlib.util.find_spec("stable_baselines3") is not None:
+            manager.policy = object()
+            unsupported = client.get(path)
+            assert unsupported.status_code == 409
+            assert "standard PPO MLP" in unsupported.json()["detail"]
+        manager._training_snapshot = manager._snapshot().model_copy(update={"execution_mode": "training"})
+        training = client.get(path)
+        assert training.status_code == 409
+        assert "training view" in training.json()["detail"]
+
+
 def test_metabolism_patch_preserves_episode_and_policy_and_changes_next_step() -> None:
     with TestClient(app) as client:
         manager = client.app.state.simulation
@@ -110,9 +229,11 @@ def test_metabolism_patch_preserves_episode_and_policy_and_changes_next_step() -
         })
         assert updated.status_code == 200, updated.text
         settings = client.get("/simulation/config").json()
-        assert settings == initial | {"metabolism": initial["metabolism"] | {
-            "max_energy": 20, "max_fatigue": 20, "basal_energy_cost": 2,
-            "awake_fatigue_gain": 2, "sleep_recovery": 1,
+        assert settings == initial | {"physiology": initial["physiology"] | {
+            "metabolism": initial["physiology"]["metabolism"] | {
+                "max_energy": 20, "max_fatigue": 20, "basal_energy_cost": 2,
+                "awake_fatigue_gain": 2, "sleep_recovery": 1,
+            },
         }}
         after = client.get("/simulation/state").json()
         for key in ("episode", "simulation_step", "metrics", "resources", "cumulative_reward"):
@@ -130,7 +251,7 @@ def test_metabolism_patch_preserves_episode_and_policy_and_changes_next_step() -
         assert (sleeping["energy"], sleeping["fatigue"]) == (17.5, 1.75)
 
         reset = client.post("/simulation/config/metabolism/reset")
-        assert reset.json() == initial["metabolism"]
+        assert reset.json() == initial["physiology"]["metabolism"]
         assert client.get("/simulation/state").json()["agents"][0]["energy"] == 17.5
         assert manager.policy is policy
 
@@ -152,10 +273,240 @@ def test_metabolism_patch_validates_against_current_settings_atomically() -> Non
         assert client.get("/simulation/state").json()["status"] == "running"
 
 
+def test_environment_and_brain_updates_are_independent_and_preserve_policy() -> None:
+    with TestClient(app) as client:
+        manager = client.app.state.simulation
+        policy = manager.policy = object()
+        observation_space = manager.env.observation_space
+        action_space = manager.env.action_space
+
+        updated = client.patch("/simulation/config/environment", json={
+            "food_spawn_rate": 1,
+            "min_food_per_spawn": 2,
+            "max_food_per_spawn": 2,
+            "max_food": 10,
+        })
+        assert updated.status_code == 200, updated.text
+        before = client.get("/simulation/state").json()
+        transition = client.post("/simulation/step", json={"action": 0}).json()
+        after = transition["snapshot"]
+        assert len(after["resources"]) == min(10, len(before["resources"]) + 2)
+        assert all(
+            0 <= item["position"]["x"] < after["dimensions"]["width"]
+            and 0 <= item["position"]["y"] < after["dimensions"]["height"]
+            for item in after["resources"]
+        )
+
+        changed_brain = client.patch("/simulation/config/brain", json={"gamma": 0.9})
+        assert changed_brain.status_code == 200, changed_brain.text
+        assert changed_brain.json()["brain"]["gamma"] == 0.9
+        previous = client.get("/simulation/config").json()
+        rejected_radius = client.patch("/simulation/config/brain", json={"perception_radius": 2})
+        assert rejected_radius.status_code == 409
+        assert client.get("/simulation/config").json() == previous
+        assert manager.policy is policy
+        assert manager.env.observation_space is observation_space
+        assert manager.env.action_space is action_space
+
+
+def test_perception_radius_changes_observation_and_can_replace_loaded_policy() -> None:
+    with TestClient(app) as client:
+        manager = client.app.state.simulation
+        response = client.patch("/simulation/config/brain", json={"perception_radius": 2})
+        assert response.status_code == 200, response.text
+        assert response.json()["brain"]["perception_radius"] == 2
+        assert manager.env.observation_space.shape == (20,)
+        assert client.get("/simulation/state").json()["agents"][0]["perception_radius"] == 2
+        transition = client.post("/simulation/step", json={"action": 0})
+        assert transition.status_code == 200, transition.text
+        assert manager.observation.shape == (20,)
+
+        manager.policy, manager.policy_name = object(), "radius-2.zip"
+        assert client.patch("/simulation/config/brain", json={"perception_radius": 3}).status_code == 409
+        replaced = client.patch(
+            "/simulation/config/brain?unload_policy=true", json={"perception_radius": 3},
+        )
+        assert replaced.status_code == 200, replaced.text
+        assert replaced.json()["brain"]["perception_radius"] == 3
+        assert manager.policy is None
+        assert manager.env.observation_space.shape == (32,)
+        snapshot = client.get("/simulation/state").json()
+        assert snapshot["policy_name"] is None
+        assert snapshot["execution_mode"] == "simulation"
+        assert snapshot["agents"][0]["perception_radius"] == 3
+
+        manager.policy, manager.policy_name = object(), "radius-3.zip"
+        assert client.post("/simulation/config/brain/reset").status_code == 409
+        reset = client.post("/simulation/config/brain/reset?unload_policy=true")
+        assert reset.status_code == 200, reset.text
+        assert reset.json()["brain"]["perception_radius"] == 1
+        assert manager.policy is None
+
+        manager.policy, manager.policy_name = object(), "radius-1.zip"
+        unloaded = client.post("/simulation/policy/unload")
+        assert unloaded.status_code == 200, unloaded.text
+        assert unloaded.json()["policy_name"] is None
+        assert manager.policy is None
+
+
+@pytest.mark.parametrize("max_food", [None, 5])
+def test_density_changes_adjust_existing_food_in_both_directions(max_food) -> None:
+    with TestClient(app) as client:
+        response = client.patch("/simulation/config/environment", json={
+            "width": 10, "height": 10, "initial_food_density": 0.4,
+            "food_spawn_rate": 0, "max_food": max_food,
+        })
+        assert response.status_code == 200, response.text
+        client.post("/simulation/step", json={"action": 0})
+        manager = client.app.state.simulation
+        policy = manager.policy = object()
+        world = manager.env.world
+        before = client.get("/simulation/state").json()
+
+        for density in (0.01, 0.015, 0.4, 0, 1):
+            changed = client.patch("/simulation/config/environment", json={
+                "initial_food_density": density,
+            })
+            assert changed.status_code == 200, changed.text
+            snapshot = client.get("/simulation/state").json()
+            expected = min(ceil(100 * density), max_food if max_food is not None else 100)
+            assert len(snapshot["resources"]) == expected
+            assert snapshot["agents"] == before["agents"]
+            assert snapshot["episode"] == before["episode"]
+            assert snapshot["simulation_step"] == before["simulation_step"]
+            assert snapshot["cumulative_reward"] == before["cumulative_reward"]
+            assert manager.env.world is world
+            assert manager.policy is policy
+
+        world.plants.pop(next(iter(world.plants)))
+        remaining = dict(world.plants)
+        assert client.patch("/simulation/config/physiology", json={
+            "move_energy_cost": 0.5,
+        }).status_code == 200
+        assert world.plants == remaining
+        assert client.patch("/simulation/config/environment", json={
+            "food_spawn_rate": 0.02, "initial_food_density": 1,
+        }).status_code == 200
+        assert world.plants == remaining
+
+
+def test_dimension_change_requires_pause_and_resets_world_without_replacing_policy() -> None:
+    class IdlePolicy:
+        def predict(self, observation, deterministic=True):
+            return 0, None
+
+    with TestClient(app) as client:
+        manager = client.app.state.simulation
+        policy = manager.policy = IdlePolicy()
+        observation_space = manager.env.observation_space
+        action_space = manager.env.action_space
+        assert client.post("/simulation/start").is_success
+        rejected = client.patch("/simulation/config/environment", json={"width": 2})
+        assert rejected.status_code == 409
+        assert client.post("/simulation/pause").is_success
+
+        response = client.patch("/simulation/config/environment", json={
+            "width": 2, "height": 3,
+        })
+        assert response.status_code == 200, response.text
+        snapshot = client.get("/simulation/state").json()
+        assert snapshot["dimensions"] == {"width": 2, "height": 3}
+        assert snapshot["simulation_step"] == 0
+        assert manager.policy is policy
+        assert manager.env.observation_space is observation_space
+        assert manager.env.action_space is action_space
+        assert manager.env.world.contains(manager.env.rabbit.position)
+
+
+def test_environment_and_physiology_validation_is_atomic() -> None:
+    with TestClient(app) as client:
+        original = client.get("/simulation/config").json()
+        for path, body in (
+            ("/simulation/config/environment", {"width": 0}),
+            ("/simulation/config/environment", {"min_food_per_spawn": 3, "max_food_per_spawn": 2}),
+            ("/simulation/config/physiology", {"food_units_per_eat": 0}),
+            ("/simulation/config/brain", {"batch_size": 513, "n_steps": 512}),
+        ):
+            assert client.patch(path, json=body).status_code == 422
+            assert client.get("/simulation/config").json() == original
+
+
+def test_ppo_hyperparameters_preserve_loaded_policy_and_validate_partial_updates() -> None:
+    with TestClient(app) as client:
+        manager = client.app.state.simulation
+        policy = manager.policy = object()
+        before = client.get("/simulation/state").json()
+        values = {
+            "n_epochs": 3, "gae_lambda": 0.9, "clip_range": 0.15,
+            "vf_coef": 0.7, "max_grad_norm": 0.8, "target_kl": 0.02,
+        }
+        updated = client.patch("/simulation/config/brain", json=values)
+        assert updated.status_code == 200, updated.text
+        assert values.items() <= updated.json()["brain"].items()
+        assert manager.policy is policy
+        assert client.get("/simulation/state").json() == before
+
+        original = client.get("/simulation/config").json()
+        for invalid in (
+            {"n_epochs": 0}, {"n_epochs": 1.5}, {"gae_lambda": 1.1},
+            {"clip_range": 0}, {"vf_coef": -1}, {"max_grad_norm": 0},
+            {"target_kl": 0}, {"batch_size": 1}, {"n_steps": 1},
+            {"n_steps": 32},
+        ):
+            response = client.patch("/simulation/config/brain", json=invalid)
+            assert response.status_code == 422, response.text
+            assert client.get("/simulation/config").json() == original
+        disabled = client.patch("/simulation/config/brain", json={"target_kl": None})
+        assert disabled.status_code == 200, disabled.text
+        assert disabled.json()["brain"]["target_kl"] is None
+        assert manager.policy is policy
+
+
+def test_loading_checkpoint_keeps_live_environment_and_physiology(tmp_path, monkeypatch) -> None:
+    stable_baselines3 = pytest.importorskip("stable_baselines3")
+    from adaptive_ai.environments.rabbit_survival import RabbitSurvivalConfig
+    from adaptive_ai.environments.rabbit_survival.run_config import write_config
+
+    monkeypatch.setenv("ADAPTIVE_AI_MODELS_DIR", str(tmp_path))
+    run = tmp_path / "policy-run"
+    run.mkdir()
+    checkpoint = run / "policy.zip"
+    checkpoint.touch()
+    write_config(run / "config.json", RabbitSurvivalConfig())
+
+    with TestClient(app) as client:
+        manager = client.app.state.simulation
+        assert client.patch("/simulation/config/environment", json={
+            "width": 7, "height": 4, "initial_food_density": 0.25,
+        }).is_success
+        assert client.patch("/simulation/config/physiology", json={
+            "metabolism": {"max_energy": 20},
+        }).is_success
+
+        class FakePolicy:
+            def predict(self, observation, deterministic=True):
+                return 0, None
+
+        policy = FakePolicy()
+        policy.observation_space = manager.env.observation_space
+        policy.action_space = manager.env.action_space
+        monkeypatch.setattr(
+            stable_baselines3.PPO, "load",
+            lambda *args, **kwargs: policy,
+        )
+        response = client.post("/simulation/policy", json={"model_name": "policy-run/policy.zip"})
+        assert response.status_code == 200, response.text
+        assert response.json()["dimensions"] == {"width": 7, "height": 4}
+        assert manager.config.physiology.metabolism.max_energy == 20
+        assert manager.policy is policy
+
+
 def test_training_requires_optional_dependencies_and_configured_output(monkeypatch) -> None:
     monkeypatch.delenv("ADAPTIVE_AI_MODELS_DIR", raising=False)
     with TestClient(app) as client:
         assert client.post("/training/start", json={"total_steps": 511}).status_code == 422
+        assert client.post("/training/start", json={"display_name": "   "}).status_code == 422
+        assert client.post("/training/start", json={"display_name": "x" * 81}).status_code == 422
         assert client.post("/training/start", json={"total_steps": 512}).status_code == 503
 
 
@@ -251,6 +602,38 @@ def test_policy_names_are_saved_and_renamed_without_changing_checkpoint_files(tm
         }).status_code == 422
 
 
+def test_training_name_labels_checkpoints_and_explicit_names_take_precedence(tmp_path, monkeypatch) -> None:
+    run = tmp_path / "live-example"
+    run.mkdir()
+    (run / "config.json").write_text("{}", encoding="utf-8")
+    (run / "training-name.txt").write_text("Meadow rabbit", encoding="utf-8")
+    for name in ("ppo_final.zip", "ppo_512_steps.zip"):
+        (run / name).touch()
+    monkeypatch.setenv("ADAPTIVE_AI_MODELS_DIR", str(tmp_path))
+
+    with TestClient(app) as client:
+        names = client.get("/simulation/policies").json()["names"]
+        assert names == {
+            "live-example/ppo_final.zip": "Meadow rabbit",
+            "live-example/ppo_512_steps.zip": "Meadow rabbit · ppo_512_steps",
+        }
+        response = client.post("/simulation/policies/name", json={
+            "model_name": "live-example/ppo_final.zip", "display_name": "Best rabbit",
+        })
+        assert response.json()["names"]["live-example/ppo_final.zip"] == "Best rabbit"
+        assert client.get("/simulation/policies").json()["names"]["live-example/ppo_512_steps.zip"] == names["live-example/ppo_512_steps.zip"]
+
+    with TestClient(app) as client:
+        assert client.get("/simulation/policies").json()["names"]["live-example/ppo_final.zip"] == "Best rabbit"
+        (run / "training-name.txt").write_text("x" * 80, encoding="utf-8")
+        checkpoint = "live-example/ppo_512_steps.zip"
+        derived_name = client.get("/simulation/policies").json()["names"][checkpoint]
+        assert len(derived_name) == 80
+        assert client.post("/simulation/policies/name", json={
+            "model_name": checkpoint, "display_name": derived_name,
+        }).status_code == 200
+
+
 def test_delete_policy_removes_only_the_selected_checkpoint(tmp_path, monkeypatch) -> None:
     run = tmp_path / "run"
     run.mkdir()
@@ -282,11 +665,14 @@ def test_live_training_streams_snapshots_and_loads_saved_policy(tmp_path, monkey
     pytest.importorskip("stable_baselines3")
     monkeypatch.setenv("ADAPTIVE_AI_MODELS_DIR", str(tmp_path))
     with TestClient(app) as client:
-        started = client.post("/training/start", json={"total_steps": 512, "seed": 17})
+        started = client.post("/training/start", json={
+            "total_steps": 512, "seed": 17, "display_name": "  Meadow rabbit  ",
+        })
         assert started.status_code == 200, started.text
         initial = started.json()
         assert initial["execution_mode"] == "training"
         assert initial["status"] == "running"
+        assert initial["training_name"] == "Meadow rabbit"
         run_name = initial["training_run"]
         deadline = time.monotonic() + 120
         while time.monotonic() < deadline:
@@ -299,12 +685,15 @@ def test_live_training_streams_snapshots_and_loads_saved_policy(tmp_path, monkey
             pytest.fail("live PPO run did not finish")
 
         assert latest["execution_mode"] == "training"
+        assert latest["training_name"] == "Meadow rabbit"
         assert latest["training_timesteps"] >= 512
         assert (tmp_path / run_name / "ppo_final.zip").is_file()
         assert (tmp_path / run_name / "config.json").is_file()
+        assert (tmp_path / run_name / "training-name.txt").read_text(encoding="utf-8") == "Meadow rabbit"
 
         checkpoint = f"{run_name}/ppo_final.zip"
         assert checkpoint in client.get("/simulation/policies").json()["policies"]
+        assert client.get("/simulation/policies").json()["names"][checkpoint] == "Meadow rabbit"
         loaded = client.post(
             "/simulation/policy",
             json={"model_name": checkpoint},
@@ -315,6 +704,7 @@ def test_live_training_streams_snapshots_and_loads_saved_policy(tmp_path, monkey
 
         restarted = client.post("/training/start", json={"total_steps": 5_000_000, "seed": 19})
         assert restarted.status_code == 200, restarted.text
+        assert restarted.json()["training_name"] is None
         assert client.post("/simulation/start").status_code == 409
         assert client.post("/simulation/pause").status_code == 409
         assert client.post("/simulation/reset", json={"seed": 20}).status_code == 409

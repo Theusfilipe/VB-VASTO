@@ -4,6 +4,7 @@ from gymnasium.error import ResetNeeded
 from gymnasium.utils.env_checker import check_env
 
 from adaptive_ai.environments.rabbit_survival import RabbitSurvivalConfig, RabbitSurvivalEnv
+from adaptive_ai.environments.rabbit_survival.config import EnvironmentConfig, RabbitPhysiologyConfig
 from adaptive_ai.environments.rabbit_survival.actions import Action
 from adaptive_ai.mechanics.metabolism import MetabolismConfig
 from adaptive_ai.resources.plant_fiber import PlantFiber
@@ -104,6 +105,55 @@ def test_seeded_spawn_and_regeneration() -> None:
         assert a[1:] == b[1:]
         assert first.world.plants == second.world.plants
         assert len(first.world.plants) == first.world.resource_target
+
+
+def test_food_spawn_quantity_and_population_cap() -> None:
+    config = RabbitSurvivalConfig(
+        environment=EnvironmentConfig(
+            width=3,
+            height=3,
+            initial_food_density=0,
+            food_spawn_rate=1,
+            min_food_per_spawn=2,
+            max_food_per_spawn=2,
+            max_food=3,
+        ),
+    )
+    env = RabbitSurvivalEnv(config)
+    env.reset(seed=4)
+    assert not env.world.plants
+    env.step(Action.IDLE)
+    assert len(env.world.plants) == 2
+    env.step(Action.IDLE)
+    assert len(env.world.plants) == 3
+    env.step(Action.IDLE)
+    assert len(env.world.plants) == 3
+    assert all(env.world.contains(position) for position in env.world.plants)
+
+
+def test_eating_consumes_configured_food_units() -> None:
+    config = RabbitSurvivalConfig(
+        width=1,
+        height=1,
+        resource_density=1,
+        physiology=RabbitPhysiologyConfig(
+            inventory_capacity=3,
+            food_units_per_eat=2,
+            plant_nutrition=10,
+        ),
+    )
+    env = RabbitSurvivalEnv(config)
+    env.reset(seed=0)
+    for _ in range(3):
+        assert env.rabbit.inventory.add(env.world.plants[(0, 0)])
+    energy = env.rabbit.energy
+    _, _, _, _, info = env.step(Action.EAT)
+    assert info["food_eaten"] == 2
+    assert len(env.rabbit.inventory) == 1
+    assert env.rabbit.energy == min(
+        config.physiology.metabolism.max_energy,
+        energy - config.physiology.metabolism.basal_energy_cost + 20,
+    )
 
 
 def test_gymnasium_contract() -> None:

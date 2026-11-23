@@ -15,6 +15,21 @@ type Props = {
 
 const INSET = 14;
 
+function useWorldIcon(src: string) {
+  const [icon, setIcon] = useState<HTMLImageElement | null>(null);
+  useEffect(() => {
+    const image = new Image();
+    image.onload = () => setIcon(image);
+    image.onerror = () => console.error(`Could not load world icon: ${src}`);
+    image.src = src;
+    return () => {
+      image.onload = null;
+      image.onerror = null;
+    };
+  }, [src]);
+  return icon;
+}
+
 export function WorldCanvas({
   width,
   height,
@@ -25,6 +40,8 @@ export function WorldCanvas({
 }: Props) {
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const [canvasWidth, setCanvasWidth] = useState(0);
+  const rabbit = useWorldIcon("/rabbit.svg");
+  const grass = useWorldIcon("/grass.svg");
 
   const draw = useCallback(() => {
     const canvas = canvasRef.current;
@@ -65,15 +82,20 @@ export function WorldCanvas({
     for (const resource of resources) {
       const x = left + (resource.position.x + 0.5) * cell;
       const y = top + (resource.position.y + 0.5) * cell;
-      context.fillStyle = "#75a684";
-      context.beginPath();
-      context.arc(x, y, Math.max(5, cell * 0.13), 0, Math.PI * 2);
-      context.fill();
-      context.fillStyle = "#fff";
-      context.font = `600 ${Math.max(9, cell * 0.16)}px ui-sans-serif`;
-      context.textAlign = "center";
-      context.textBaseline = "middle";
-      context.fillText(String(resource.quantity), x, y);
+      if (grass) {
+        const occupied = agents.some(({ position }) =>
+          position.x === resource.position.x && position.y === resource.position.y);
+        const size = cell * (occupied ? 0.38 : 0.58);
+        const offset = occupied ? cell * 0.25 : 0;
+        context.drawImage(grass, x - size / 2 - offset, y - size / 2 + offset, size, size);
+      }
+      if (resource.quantity > 1) {
+        context.fillStyle = "#365d40";
+        context.font = `600 ${cell * 0.18}px ui-sans-serif`;
+        context.textAlign = "right";
+        context.textBaseline = "bottom";
+        context.fillText(String(resource.quantity), x + cell * 0.45, y + cell * 0.47, cell * 0.65);
+      }
     }
 
     for (const agent of agents) {
@@ -88,23 +110,21 @@ export function WorldCanvas({
         context.fill();
         context.stroke();
       }
-      context.fillStyle = agent.alive ? "#355d86" : "#a8aaa4";
-      context.strokeStyle = "#fff";
-      context.lineWidth = 3;
-      context.beginPath();
-      context.arc(x, y, cell * 0.2, 0, Math.PI * 2);
-      context.fill();
-      context.stroke();
-      context.fillStyle = "#fff";
-      context.font = `600 ${cell * 0.22}px ui-sans-serif`;
-      context.textAlign = "center";
-      context.textBaseline = "middle";
-      context.fillText("R", x, y + 1);
+      if (rabbit) {
+        const size = cell * 0.7;
+        context.save();
+        if (!agent.alive) {
+          context.filter = "grayscale(1)";
+          context.globalAlpha = 0.55;
+        }
+        context.drawImage(rabbit, x - size / 2, y - size / 2, size, size);
+        context.restore();
+      }
     }
     context.strokeStyle = "#aebbb0";
     context.lineWidth = 2;
     context.strokeRect(left, top, cell * width, cell * height);
-  }, [agents, canvasWidth, height, resources, selectedAgent, width]);
+  }, [agents, canvasWidth, grass, height, rabbit, resources, selectedAgent, width]);
 
   useEffect(() => {
     const canvas = canvasRef.current;

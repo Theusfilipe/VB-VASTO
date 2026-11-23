@@ -1,14 +1,15 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { WorldCanvas } from "@/components/WorldCanvas";
+import { ConfigurationPanel } from "@/components/ConfigurationPanel";
 import { TrainingMetrics } from "@/components/TrainingMetrics";
 import { TopNavigation } from "@/components/TopNavigation";
 import { API_URL, WS_URL } from "@/lib/types";
 import type { AgentSnapshot, PolicyCatalog, SimulationConfig, SimulationSnapshot } from "@/lib/types";
 
 const ACTIONS = ["Idle", "Move up", "Move down", "Move left", "Move right", "Collect", "Eat", "Sleep"];
-const speeds = [1, 2, 5, 10] as const;
+const speeds = [1, 2, 3, 5, 10, 20, 50] as const;
 
 async function request<T>(path: string, body?: unknown): Promise<T> {
   const response = await fetch(`${API_URL}${path}`, {
@@ -40,7 +41,7 @@ function Inspector({ agent, reward }: { agent: AgentSnapshot | undefined; reward
   }
   return (
     <div className="inspector-content">
-      <div className="agent-name"><span className="agent-avatar">R</span><div><b>Rabbit</b><span>{agent.alive ? "Alive" : "Deceased"}</span></div></div>
+      <div className="agent-name"><span className="agent-avatar" aria-hidden="true" /><div><b>Rabbit</b><span>{agent.alive ? "Alive" : "Deceased"}</span></div></div>
       <p className="agent-id" title={agent.identifier}>{agent.identifier}</p>
       <StatBar label="Energy" value={agent.energy} max={agent.max_energy} tone="energy" />
       <StatBar label="Fatigue" value={agent.fatigue} max={agent.max_fatigue} tone="fatigue" />
@@ -67,6 +68,7 @@ export function Dashboard() {
   const [trainingBudget, setTrainingBudget] = useState<"steps" | "episodes">("steps");
   const [trainingEpisodeLimit, setTrainingEpisodeLimit] = useState("");
   const [trainingSeed, setTrainingSeed] = useState("0");
+  const [trainingName, setTrainingName] = useState("");
   const [policyName, setPolicyName] = useState("");
   const [catalog, setCatalog] = useState<PolicyCatalog | null>(null);
   const [catalogError, setCatalogError] = useState<string | null>(null);
@@ -76,6 +78,55 @@ export function Dashboard() {
   const [busy, setBusy] = useState(false);
   const [trainingRequest, setTrainingRequest] = useState<"starting" | "stopping" | null>(null);
   const [trainingError, setTrainingError] = useState<string | null>(null);
+  const brainWindow = useRef<Window | null>(null);
+
+  const openBrain = useCallback((identifier: string) => {
+    setSelectedAgent(identifier);
+    if (brainWindow.current && !brainWindow.current.closed) {
+      brainWindow.current.postMessage(
+        { type: "adaptive-field:select-rabbit", identifier }, window.location.origin,
+      );
+      brainWindow.current.focus();
+      return;
+    }
+    const popup = window.open(
+      `/brain?agent=${encodeURIComponent(identifier)}`,
+      "adaptive-rabbit-brain",
+      "popup=yes,width=1120,height=820,resizable=yes,scrollbars=yes",
+    );
+    if (!popup) {
+      setError("The brain inspector popup was blocked. Allow popups for this dashboard and try again.");
+      return;
+    }
+    brainWindow.current = popup;
+    popup.focus();
+  }, []);
+
+  useEffect(() => {
+    if (selectedAgent && brainWindow.current && !brainWindow.current.closed) {
+      brainWindow.current.postMessage(
+        { type: "adaptive-field:select-rabbit", identifier: selectedAgent }, window.location.origin,
+      );
+    }
+
+    function syncBrainSelection(event: MessageEvent<unknown>) {
+      const popup = brainWindow.current;
+      const data = event.data;
+      if (
+        selectedAgent && popup && !popup.closed
+        && event.origin === window.location.origin && event.source === popup
+        && typeof data === "object" && data !== null
+        && "type" in data && data.type === "adaptive-field:brain-ready"
+      ) {
+        popup.postMessage(
+          { type: "adaptive-field:select-rabbit", identifier: selectedAgent }, window.location.origin,
+        );
+      }
+    }
+
+    window.addEventListener("message", syncBrainSelection);
+    return () => window.removeEventListener("message", syncBrainSelection);
+  }, [selectedAgent]);
 
   const updateSnapshot = useCallback((next: SimulationSnapshot) => {
     setSnapshot(next);
@@ -153,6 +204,9 @@ export function Dashboard() {
     try {
       const result = await request<SimulationSnapshot | { snapshot: SimulationSnapshot }>(path, body ?? {});
       updateSnapshot("snapshot" in result ? result.snapshot : result);
+      if (path.startsWith("/simulation/policy")) {
+        setConfig(await request<SimulationConfig>("/simulation/config"));
+      }
     } catch (reason) {
       const message = reason instanceof Error ? reason.message.trim() : "";
       if (trainingRequestType) {
@@ -220,7 +274,7 @@ export function Dashboard() {
         <div className="episode-badge"><span>{liveTraining ? "EPISODES COMPLETED" : "EPISODE"}</span><b>{(liveTraining ? snapshot?.training_episodes : snapshot?.episode) ?? "—"}</b><i />{trainingRunning ? "LIVE TRAINING" : completedRun ? "TRAINING ENDED" : running ? activePolicy ? "POLICY PLAYBACK" : "IDLE PLAYBACK" : "PAUSED"}</div>
       </section>
 
-      {error && <div className="error-banner" role="status"><span>Connection notice</span>{error}<button onClick={() => window.location.reload()}>Retry</button></div>}
+      {error && <div className="error-banner" role="status"><span>Backend notice</span>{error}<button onClick={() => window.location.reload()}>Retry</button></div>}
 
       <section className="workspace">
         <div className="panel world-panel">
@@ -232,7 +286,7 @@ export function Dashboard() {
               agents={snapshot.agents}
               resources={snapshot.resources}
               selectedAgent={selectedAgent}
-              onSelectAgent={setSelectedAgent}
+              onSelectAgent={openBrain}
             />
           ) : <div className="world-loading">Waiting for simulation snapshot…</div>}
           <div className="world-legend"><span><i className="legend-rabbit" />Rabbit</span><span><i className="legend-resource" />Plant fiber</span><span><i className="legend-radius" />Perception radius</span><span className="world-step">STEP <b>{snapshot?.simulation_step ?? "—"}</b></span></div>
@@ -250,7 +304,7 @@ export function Dashboard() {
             </section>
             <section className="control-section" aria-labelledby="simulation-heading">
               <h3 id="simulation-heading">Run simulation</h3>
-              <p>{liveTraining ? "Load a saved policy or return to the simulation before running it." : activePolicy ? <>Active policy: <strong>{activePolicy}</strong>. The simulation runs it without further training.</> : "No policy loaded. The idle simulation advances time without moving the rabbit or training it."}</p>
+              <p>{liveTraining ? "Load a saved policy or return to the simulation before running it." : activePolicy ? <>Active policy: <strong>{catalog?.names[activePolicy] ?? activePolicy}</strong>. The simulation runs it without further training.</> : "No policy loaded. The idle simulation advances time without moving the rabbit or training it."}</p>
               <div className="control-row">
                 <button className="button button-primary" disabled={blocked || running || liveTraining} onClick={() => void control("/simulation/start")}>{activePolicy ? "Run policy" : "Run idle simulation"}</button>
                 <button className="button button-outline" disabled={blocked || !running || liveTraining} onClick={() => void control("/simulation/pause")}>Pause simulation</button>
@@ -262,8 +316,10 @@ export function Dashboard() {
                   {catalog?.policies.map((name) => <option key={name} value={name}>{catalog.names[name] ? `${catalog.names[name]} · ${name}` : name}</option>)}
                 </select>
                 <button className="button button-outline" disabled={blocked || running || !policyName} onClick={() => void control("/simulation/policy", { model_name: policyName })}>Load policy</button>
+                <button className="button button-outline" disabled={blocked || running || !activePolicy} onClick={() => void control("/simulation/policy/unload")}>Unload policy</button>
                 <button className="button button-outline" onClick={() => setCatalogRevision((current) => current + 1)}>Refresh policies</button>
               </div>
+              <p>Loading a policy uses its saved perception radius while keeping the configured environment and rabbit physiology. Unload it, or apply a new radius under Brain &amp; training, to change the perception radius.</p>
               {catalogError ? <p role="status">{catalogError}</p> : catalog?.configured === false ? <p>Set <code>ADAPTIVE_AI_MODELS_DIR</code> on the backend to list saved policies and enable training.</p> : catalog?.policies.length === 0 ? <p>No saved policies found. Train a new policy, or put a trusted checkpoint and its <code>config.json</code> in the configured models directory and refresh.</p> : null}
             </section>
             <section className="control-section" aria-labelledby="training-heading">
@@ -271,6 +327,7 @@ export function Dashboard() {
               <p>Train a new PPO policy in a separate simulation. Load its saved checkpoint under Run simulation to use it.</p>
               <p>{trainingBudget === "steps" ? "PPO finishes its current rollout, so the step budget is a minimum." : "Training stops at the requested number of completed episodes. PPO only learns from full rollouts, so very short runs may save a policy before its first update."}</p>
               <div className="control-row">
+                <label>Session name <input type="text" maxLength={80} placeholder="Optional" value={trainingName} onChange={(event) => setTrainingName(event.target.value)} disabled={trainingRunning} /></label>
                 <label>Training budget <select className="action-select" value={trainingBudget} onChange={(event) => setTrainingBudget(event.target.value === "episodes" ? "episodes" : "steps")} disabled={trainingRunning}><option value="steps">Steps</option><option value="episodes">Episodes</option></select></label>
                 {trainingBudget === "steps"
                   ? <label>Training steps <input type="number" min={512} max={5000000} value={trainingSteps} onChange={(event) => setTrainingSteps(event.target.value)} disabled={trainingRunning} /></label>
@@ -283,6 +340,7 @@ export function Dashboard() {
                     ...(trainingBudget === "steps" ? { total_steps: totalSteps } : { total_episodes: totalEpisodes }),
                     max_episode_steps: episodeLimit,
                     seed: parsedTrainingSeed,
+                    ...(trainingName.trim() ? { display_name: trainingName.trim() } : {}),
                   })}>{trainingRequest === "starting" ? "Starting training…" : "Start live training"}</button>}
                 {completedRun && <button className="button button-outline" disabled={blocked} onClick={() => void control("/simulation/pause")}>Return to simulation</button>}
               </div>
@@ -290,7 +348,7 @@ export function Dashboard() {
               {trainingError && <p role="alert"><strong>Training request failed:</strong> {trainingError}</p>}
               {snapshot?.training_error && <p role="alert"><strong>Training stopped unexpectedly:</strong> {snapshot.training_error}</p>}
               <p>Episodes can end before the limit if the rabbit starves. Leave the limit blank to use the current world&apos;s setting.</p>
-              {liveTraining && snapshot?.training_timesteps != null && <p>{snapshot.training_timesteps.toLocaleString()} training steps · {snapshot.training_episodes?.toLocaleString()} completed episodes · {snapshot.training_episode_limit} steps max per episode · {snapshot.training_run}</p>}
+              {liveTraining && snapshot?.training_timesteps != null && <p>{snapshot.training_timesteps.toLocaleString()} training steps · {snapshot.training_episodes?.toLocaleString()} completed episodes · {snapshot.training_episode_limit} steps max per episode · {snapshot.training_name ?? snapshot.training_run}</p>}
             </section>
           </div>
         </div>
@@ -298,16 +356,26 @@ export function Dashboard() {
         <aside className="panel inspector-panel">
           <div className="panel-header"><div><p className="section-label">ENTITY STATE</p><h2>Agent inspector</h2></div><span className="count-badge">{snapshot?.agents.length ?? 0} AGENT</span></div>
           <Inspector agent={selected} reward={snapshot?.cumulative_reward ?? 0} />
+          {selected && <button className="button button-outline" onClick={() => openBrain(selected.identifier)}>Open brain inspector</button>}
           <div className="inspector-foot"><span>WORLD RESOURCES</span><b>{snapshot?.resources.reduce((sum, item) => sum + item.quantity, 0) ?? 0} fiber units</b></div>
         </aside>
       </section>
+
+      {config && <ConfigurationPanel
+        config={config}
+        running={running ?? false}
+        policyLoaded={Boolean(activePolicy)}
+        configLocked={liveTraining}
+        onConfigChange={setConfig}
+        onError={setError}
+      />}
 
       <section className="panel metrics-panel">
         <div className="panel-header"><div><p className="section-label">PERFORMANCE</p><h2>Episode metrics</h2></div><span className="metrics-source">REPORTED BY SIMULATION</span></div>
         <TrainingMetrics metrics={snapshot?.metrics ?? []} />
       </section>
 
-      <footer className="footer"><span>ADAPTIVE AGENT FRAMEWORK</span><span>{config ? `Episode limit · ${config.max_episode_steps} steps` : "Connecting to environment"} <i /> Backend snapshots at 10 Hz</span></footer>
+      <footer className="footer"><span>ADAPTIVE AGENT FRAMEWORK</span><span>{config ? `Episode limit · ${config.environment.max_episode_steps} steps` : "Connecting to environment"} <i /> Backend snapshots at 10 Hz</span></footer>
     </main>
   );
 }

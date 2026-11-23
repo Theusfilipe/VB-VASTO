@@ -19,7 +19,8 @@ class LocalObservation:
 
     def observe(self, rabbit: Rabbit, world: World) -> Observation:
         x, y = rabbit.position
-        width, height = world.config.width - 1, world.config.height - 1
+        width = world.config.environment.width - 1
+        height = world.config.environment.height - 1
         return np.array([
             rabbit.energy / rabbit.max_energy,
             rabbit.fatigue / rabbit.max_fatigue,

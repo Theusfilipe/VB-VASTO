@@ -25,10 +25,11 @@ class RabbitRenderer:
     ) -> NDArray[np.uint8] | None:
         axis = self.axis
         axis.clear()
-        axis.set(xlim=(-0.5, world.config.width - 0.5),
-                 ylim=(world.config.height - 0.5, -0.5), aspect="equal")
-        axis.set_xticks(range(world.config.width))
-        axis.set_yticks(range(world.config.height))
+        environment = world.config.environment
+        axis.set(xlim=(-0.5, environment.width - 0.5),
+                 ylim=(environment.height - 0.5, -0.5), aspect="equal")
+        axis.set_xticks(range(environment.width))
+        axis.set_yticks(range(environment.height))
         axis.grid(alpha=0.3)
         if world.plants:
             xs, ys = zip(*world.plants)

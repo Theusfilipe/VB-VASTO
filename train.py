@@ -41,7 +41,7 @@ def main() -> None:
         model = train_ppo(
             env, args.output, total_steps=args.steps, seed=args.seed,
             checkpoint_every=args.checkpoint_every, episode_metrics=("food_eaten", "sleep_steps", "move_steps"),
-            resume=args.resume,
+            resume=args.resume, brain_config=config.brain,
         )
     finally:
         env.close()

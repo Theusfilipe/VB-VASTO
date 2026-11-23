@@ -79,6 +79,7 @@ def main() -> None:
             episode_metrics=("food_eaten", "sleep_steps", "move_steps"),
             snapshot_callback=emit,
             stop_file=args.stop_file,
+            brain_config=config.brain,
         )
     finally:
         env.close()

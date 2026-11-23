@@ -31,7 +31,7 @@ class RabbitSurvivalEnv(gym.Env[Observation, int]):
         self.config = config if config is not None else RabbitSurvivalConfig()
         self.render_mode = render_mode
         self.action_space = gym.spaces.Discrete(len(Action))
-        self.observer = LocalObservation(self.config.perception_radius)
+        self.observer = LocalObservation(self.config.brain.perception_radius)
         self.observation_space = self.observer.space
         self._renderer: RabbitRenderer | None = None
         self._needs_reset = True
@@ -42,8 +42,11 @@ class RabbitSurvivalEnv(gym.Env[Observation, int]):
         super().reset(seed=seed)
         self.world = World(self.config, self.np_random)
         position = self.world.cells[int(self.np_random.integers(len(self.world.cells)))]
-        self.rabbit = Rabbit(position, Metabolism(self.config.metabolism),
-                             Inventory(self.config.inventory_capacity))
+        self.rabbit = Rabbit(
+            position,
+            Metabolism(self.config.physiology.metabolism),
+            Inventory(self.config.physiology.inventory_capacity),
+        )
         self.cumulative_reward = 0.0
         self.food_eaten = self.move_steps = self.sleep_steps = 0
         self.last_action = "RESET"
@@ -56,12 +59,38 @@ class RabbitSurvivalEnv(gym.Env[Observation, int]):
         """Change an initialized rabbit's rates without advancing or restarting its episode."""
         if not hasattr(self, "rabbit"):
             raise gym.error.ResetNeeded("Call reset() before updating the active rabbit")
-        self.config = replace(self.config, metabolism=config)
-        self.world.config = self.config
+        physiology = replace(self.config.physiology, metabolism=config)
+        self.config = replace(self.config, physiology=physiology)
+        self.world.update_config(self.config)
         metabolism = self.rabbit.metabolism
         metabolism.config = config
         metabolism.energy = min(metabolism.energy, config.max_energy)
         metabolism.fatigue = min(metabolism.fatigue, config.max_fatigue)
+        self.rabbit.inventory.set_capacity(physiology.inventory_capacity)
+        return self.observer.observe(self.rabbit, self.world)
+
+    def update_configuration(self, config: RabbitSurvivalConfig) -> Observation:
+        """Apply non-dimensional settings to the current world and rabbit."""
+        if not hasattr(self, "rabbit"):
+            raise gym.error.ResetNeeded("Call reset() before updating the active rabbit")
+        if (config.environment.width, config.environment.height) != (
+            self.config.environment.width, self.config.environment.height,
+        ):
+            raise ValueError("World dimensions require a reset")
+        previous = self.config
+        self.config = config
+        self.world.update_config(config)
+        self.rabbit.metabolism.config = config.physiology.metabolism
+        self.rabbit.metabolism.energy = min(
+            self.rabbit.metabolism.energy, config.physiology.metabolism.max_energy,
+        )
+        self.rabbit.metabolism.fatigue = min(
+            self.rabbit.metabolism.fatigue, config.physiology.metabolism.max_fatigue,
+        )
+        self.rabbit.inventory.set_capacity(config.physiology.inventory_capacity)
+        if config.brain.perception_radius != previous.brain.perception_radius:
+            self.observer = LocalObservation(config.brain.perception_radius)
+            self.observation_space = self.observer.space
         return self.observer.observe(self.rabbit, self.world)
 
     def step(self, action: int) -> tuple[Observation, float, bool, bool, dict[str, Any]]:
@@ -71,7 +100,7 @@ class RabbitSurvivalEnv(gym.Env[Observation, int]):
         sleeping = outcome.action == Action.SLEEP
         self.last_action = outcome.action.name if outcome.action is not None else "INVALID"
         if not outcome.invalid:
-            self.food_eaten += int(outcome.action == Action.EAT)
+            self.food_eaten += outcome.food_consumed
             self.move_steps += int(outcome.action in MOVES)
             self.sleep_steps += int(sleeping)
         previous_energy = self.rabbit.energy
@@ -82,7 +111,10 @@ class RabbitSurvivalEnv(gym.Env[Observation, int]):
         self.rabbit.age += 1
         self.rabbit.alive = self.rabbit.energy > 0
         terminated = not self.rabbit.alive
-        truncated = not terminated and self.rabbit.age >= self.config.max_episode_steps
+        truncated = (
+            not terminated
+            and self.rabbit.age >= self.config.environment.max_episode_steps
+        )
         self._needs_reset = terminated or truncated
         self.world.regenerate()
         reward = survival_reward(

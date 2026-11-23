@@ -5,8 +5,8 @@ import sys
 import time
 from dataclasses import asdict, replace
 from pathlib import Path
-from typing import Any
-from uuid import uuid4
+from typing import Any, Literal
+from uuid import UUID, uuid4
 
 from adaptive_ai.environments.rabbit_survival import RabbitSurvivalConfig, RabbitSurvivalEnv
 from adaptive_ai.environments.rabbit_survival.actions import Action
@@ -14,12 +14,13 @@ from adaptive_ai.environments.rabbit_survival.run_config import read_config, wri
 from adaptive_ai.mechanics.metabolism import MetabolismConfig
 from gymnasium.spaces.utils import flatdim
 
-from backend.app.schemas import EpisodeMetric, OperationResult, SimulationSnapshot
+from backend.app.schemas import BrainNeuron, BrainSnapshot, EpisodeMetric, OperationResult, SimulationSnapshot
 from backend.app.snapshot import snapshot_from_env
 
 logger = logging.getLogger(__name__)
 SNAPSHOT_RATE = 10
-ALLOWED_SPEEDS = (1, 2, 5, 10)
+SIMULATION_BASE_RATE = 2
+ALLOWED_SPEEDS = (1, 2, 3, 5, 10, 20, 50)
 
 
 class SimulationManager:
@@ -72,6 +73,7 @@ class SimulationManager:
             self._ensure_training_stopped()
             self._training_snapshot = None
             self.running = False
+            self._wake.set()
             return await asyncio.to_thread(self._snapshot)
 
     async def reset(self, seed: int | None) -> SimulationSnapshot:
@@ -104,32 +106,162 @@ class SimulationManager:
                 return self._training_snapshot
             return await asyncio.to_thread(self._snapshot)
 
+    def _brain_policy(self, agent_id: UUID) -> Any:
+        if self._training_snapshot is not None:
+            raise RuntimeError(
+                "Brain inspection is unavailable in the training view; load a saved policy or return to simulation",
+            )
+        if self.env.rabbit.identifier != agent_id:
+            raise LookupError("Rabbit not found; select the current rabbit to inspect its brain")
+        if self.policy is None:
+            raise RuntimeError("No policy is loaded; load a saved policy to inspect its brain")
+        return self.policy
+
+    async def brain_snapshot(self, agent_id: UUID) -> BrainSnapshot:
+        async with self._lock:
+            policy = self._brain_policy(agent_id)
+            from backend.app.brain import inspect_brain
+
+            return await asyncio.to_thread(
+                inspect_brain,
+                policy, self.observation, self.env.observer.offsets, agent_id,
+                self.policy_name, self.episode, self.env.rabbit.age, self.running,
+            )
+
+    async def brain_neuron(
+        self, agent_id: UUID, branch: Literal["actor", "critic"], layer_index: int, neuron_index: int,
+    ) -> BrainNeuron:
+        async with self._lock:
+            policy = self._brain_policy(agent_id)
+            from backend.app.brain import inspect_neuron
+
+            return await asyncio.to_thread(
+                inspect_neuron, policy, branch, layer_index, neuron_index,
+                agent_id, self.policy_name, self.episode,
+            )
+
     async def configuration(self) -> dict[str, Any]:
         async with self._lock:
             return asdict(self.config)
 
-    async def update_metabolism(self, changes: dict[str, float] | None) -> MetabolismConfig:
+    async def update_environment(self, changes: dict[str, Any]) -> dict[str, Any]:
+        async with self._lock:
+            self._ensure_training_stopped()
+            if self._training_snapshot is not None:
+                raise RuntimeError("Return to the simulation before changing the environment")
+            return await asyncio.to_thread(self._update_environment, changes)
+
+    def _update_environment(self, changes: dict[str, Any]) -> dict[str, Any]:
+        environment = replace(self.config.environment, **changes)
+        updated = replace(self.config, environment=environment)
+        dimensions_changed = (
+            environment.width != self.config.environment.width
+            or environment.height != self.config.environment.height
+        )
+        if dimensions_changed:
+            if self.running:
+                raise RuntimeError("Pause the simulation before changing world dimensions")
+            self.config = updated
+            self.env.config = updated
+            self._reset()
+        else:
+            self.observation = self.env.update_configuration(updated)
+            self.config = self.env.config
+        return asdict(self.config)
+
+    async def update_physiology(self, changes: dict[str, Any]) -> dict[str, Any]:
         async with self._lock:
             self._ensure_training_stopped()
             if self._training_snapshot is not None:
                 raise RuntimeError("Return to the simulation before editing the active rabbit")
-            return await asyncio.to_thread(self._update_metabolism, changes)
+            return await asyncio.to_thread(self._update_physiology, changes)
 
-    def _update_metabolism(self, changes: dict[str, float] | None) -> MetabolismConfig:
-        metabolism = MetabolismConfig() if changes is None else replace(self.config.metabolism, **changes)
-        self.observation = self.env.update_metabolism(metabolism)
+    def _update_physiology(self, changes: dict[str, Any]) -> dict[str, Any]:
+        updates = dict(changes)
+        if isinstance(updates.get("metabolism"), dict):
+            updates["metabolism"] = replace(
+                self.config.physiology.metabolism, **updates["metabolism"],
+            )
+        physiology = replace(self.config.physiology, **updates)
+        updated = replace(self.config, physiology=physiology)
+        self.observation = self.env.update_configuration(updated)
         self.config = self.env.config
-        return metabolism
+        return asdict(self.config)
 
-    async def load_policy(self, model_path: Path, model_name: str) -> SimulationSnapshot:
-        candidate = await asyncio.to_thread(self._prepare_policy, model_path)
+    async def update_brain(
+        self, changes: dict[str, Any], *, unload_policy: bool = False,
+    ) -> dict[str, Any]:
         async with self._lock:
             self._ensure_training_stopped()
-            return await asyncio.to_thread(self._install_policy, *candidate, model_name)
+            if self._training_snapshot is not None:
+                raise RuntimeError("Return to the simulation before editing brain configuration")
+            return await asyncio.to_thread(self._update_brain, changes, unload_policy)
+
+    def _update_brain(self, changes: dict[str, Any], unload_policy: bool = False) -> dict[str, Any]:
+        brain = replace(self.config.brain, **changes)
+        # The observation length depends on the radius, so a loaded policy cannot consume it.
+        incompatible = (
+            self.policy is not None
+            and brain.perception_radius != self.config.brain.perception_radius
+        )
+        if incompatible and not unload_policy:
+            raise RuntimeError(
+                "The active policy was trained with a perception radius of "
+                f"{self.config.brain.perception_radius}; unload it to change the radius",
+            )
+        updated = replace(self.config, brain=brain)
+        self.observation = self.env.update_configuration(updated)
+        self.config = self.env.config
+        if incompatible:
+            self._unload_policy()
+        return asdict(self.config)
+
+    async def unload_policy(self) -> SimulationSnapshot:
+        async with self._lock:
+            self._ensure_training_stopped()
+            self._unload_policy()
+            return await asyncio.to_thread(self._snapshot)
+
+    def _unload_policy(self) -> None:
+        self.policy = None
+        self.policy_name = None
+        self._training_snapshot = None
+        self.metrics.clear()
+
+    async def update_metabolism(self, changes: dict[str, float] | None) -> MetabolismConfig:
+        physiology = await self.update_physiology({
+            "metabolism": asdict(MetabolismConfig()) if changes is None else changes,
+        })
+        return MetabolismConfig(**physiology["physiology"]["metabolism"])
+
+    async def load_policy(self, model_path: Path, model_name: str) -> SimulationSnapshot:
+        async with self._lock:
+            config = self.config
+        candidate = await asyncio.to_thread(self._prepare_policy, model_path, config)
+        candidate_env = candidate[0]
+        installed = False
+        try:
+            async with self._lock:
+                self._ensure_training_stopped()
+                if self.config != config:
+                    await asyncio.to_thread(candidate_env.close)
+                    candidate = await asyncio.to_thread(
+                        self._prepare_policy, model_path, self.config,
+                    )
+                    candidate_env = candidate[0]
+                snapshot = await asyncio.to_thread(
+                    self._install_policy, *candidate, model_name,
+                )
+                installed = True
+                return snapshot
+        finally:
+            if not installed:
+                await asyncio.to_thread(candidate_env.close)
 
     async def start_live_training(
         self, total_steps: int | None, seed: int, models_directory: Path, *,
         total_episodes: int | None = None, max_episode_steps: int | None = None,
+        display_name: str | None = None,
     ) -> SimulationSnapshot:
         async with self._lock:
             self._ensure_training_stopped()
@@ -138,14 +270,22 @@ class SimulationManager:
             run_name = f"live-{uuid4().hex[:12]}"
             output = models_directory / run_name
             config = self.config if max_episode_steps is None else replace(
-                self.config, max_episode_steps=max_episode_steps,
+                self.config,
+                environment=replace(
+                    self.config.environment,
+                    max_episode_steps=max_episode_steps,
+                ),
             )
             await asyncio.to_thread(output.mkdir, parents=True, exist_ok=False)
             await asyncio.to_thread(write_config, output / "config.json", config)
+            if display_name is not None:
+                await asyncio.to_thread(
+                    (output / "training-name.txt").write_text, display_name, encoding="utf-8",
+                )
             stop_file = output / "STOP"
             training_snapshot = self._snapshot().model_copy(update={
                 "status": "running", "execution_mode": "training",
-                "training_run": run_name, "training_timesteps": 0,
+                "training_run": run_name, "training_name": display_name, "training_timesteps": 0,
                 "training_episodes": 0, "training_episode_limit": config.max_episode_steps,
             })
             repository_root = Path(__file__).resolve().parents[2]
@@ -167,7 +307,7 @@ class SimulationManager:
             self._training_process = process
             self._training_snapshot = training_snapshot
             self._training_task = asyncio.create_task(
-                self._collect_live_training(process, run_name),
+                self._collect_live_training(process, run_name, display_name),
                 name=f"live-training-{run_name}",
             )
             return training_snapshot
@@ -196,7 +336,8 @@ class SimulationManager:
                     pass
                 next_tick = time.monotonic()
                 continue
-            next_tick += 1 / (SNAPSHOT_RATE * self.speed)
+            self._wake.clear()
+            next_tick += 1 / (SIMULATION_BASE_RATE * self.speed)
             async with self._lock:
                 if self.running and not self._closed:
                     try:
@@ -204,10 +345,17 @@ class SimulationManager:
                     except Exception:
                         logger.exception("Simulation runner paused after an error")
                         self.running = False
-            await asyncio.sleep(max(0, next_tick - time.monotonic()))
+            try:
+                await asyncio.wait_for(
+                    self._wake.wait(), timeout=max(0, next_tick - time.monotonic()),
+                )
+            except TimeoutError:
+                pass
+            else:
+                next_tick = time.monotonic()
 
     async def _collect_live_training(
-        self, process: subprocess.Popen[bytes], run_name: str,
+        self, process: subprocess.Popen[bytes], run_name: str, display_name: str | None,
     ) -> None:
         if process.stdout is None:
             raise RuntimeError("Live training worker stdout was not captured")
@@ -218,7 +366,9 @@ class SimulationManager:
                 try:
                     snapshot = SimulationSnapshot.model_validate_json(decoded[len(prefix):])
                     # Keep controls locked until the worker has exited.
-                    self._training_snapshot = snapshot.model_copy(update={"status": "running"})
+                    self._training_snapshot = snapshot.model_copy(update={
+                        "status": "running", "training_name": display_name,
+                    })
                 except ValueError:
                     logger.exception("Ignoring invalid live training snapshot")
             elif decoded:
@@ -293,11 +443,18 @@ class SimulationManager:
         )
 
     def _prepare_policy(
-        self, model_path: Path,
+        self, model_path: Path, active_config: RabbitSurvivalConfig,
     ) -> tuple[RabbitSurvivalEnv, Any, Any, RabbitSurvivalConfig]:
         from stable_baselines3 import PPO
 
-        config = read_config(model_path.with_name("config.json"))
+        checkpoint_config = read_config(model_path.with_name("config.json"))
+        config = replace(
+            active_config,
+            brain=replace(
+                active_config.brain,
+                perception_radius=checkpoint_config.brain.perception_radius,
+            ),
+        )
         candidate_env = RabbitSurvivalEnv(config)
         observation, _ = candidate_env.reset(seed=0)
         try:

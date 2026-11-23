@@ -25,7 +25,23 @@ class Inventory:
         return True
 
     def consume(self, resource_type: str) -> Resource | None:
-        for index, item in enumerate(self._items):
-            if item.resource_type == resource_type:
-                return self._items.pop(index)
-        return None
+        items = self.consume_many(resource_type, 1)
+        return items[0] if items else None
+
+    def consume_many(self, resource_type: str, limit: int) -> tuple[Resource, ...]:
+        if limit < 1:
+            raise ValueError("Consume limit must be positive")
+        consumed: list[Resource] = []
+        index = 0
+        while index < len(self._items) and len(consumed) < limit:
+            if self._items[index].resource_type == resource_type:
+                consumed.append(self._items.pop(index))
+            else:
+                index += 1
+        return tuple(consumed)
+
+    def set_capacity(self, capacity: int) -> None:
+        if capacity < 0:
+            raise ValueError("Inventory capacity cannot be negative")
+        self._capacity = capacity
+        del self._items[capacity:]

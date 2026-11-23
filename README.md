@@ -100,33 +100,84 @@ steps per episode. Results can vary by seed and configuration.
 
 By default, the world is a 5 × 5 grid with 8 plant cells and a 200-step time
 limit. Reset samples the starting cells and rabbit position using Gymnasium's
-seeded random generator. Below the target plant count (`ceil(width × height × resource_density)`), each tick has a 25% chance to regenerate one plant at a
-uniformly sampled empty cell. The rabbit's opaque UUID is deliberately
-independent of the simulation seed and never enters policy observations.
+seeded random generator. Each step has a 25% chance of one food-spawn event,
+placed uniformly among empty cells. The default food cap equals the initial
+population, preserving the original default ecology; set `max_food` to raise
+that cap. The rabbit's opaque UUID is deliberately independent of the
+simulation seed and never enters policy observations.
 
-Supply `train.py --config path/to/config.json` to override defaults. Fields map
-to `RabbitSurvivalConfig`, with nested `metabolism` and `rewards` objects.
-Omitted fields use their defaults. For example:
+Supply `train.py --config path/to/config.json` to override defaults. The
+canonical format keeps environment, rabbit physiology, and brain settings
+separate; older flat configuration files are still accepted. Omitted fields
+use their defaults. For example:
 
 ```json
 {
-  "width": 6,
-  "height": 5,
-  "resource_density": 0.4,
-  "regeneration_probability": 0.2,
-  "perception_radius": 2,
-  "metabolism": {"max_energy": 40},
+  "environment": {
+    "width": 6,
+    "height": 5,
+    "initial_food_density": 0.4,
+    "food_spawn_rate": 0.2,
+    "min_food_per_spawn": 1,
+    "max_food_per_spawn": 2,
+    "max_food": 20
+  },
+  "physiology": {
+    "move_energy_cost": 1.0,
+    "food_units_per_eat": 1,
+    "metabolism": {"max_energy": 40}
+  },
+  "brain": {
+    "perception_radius": 2,
+    "learning_rate": 0.0003,
+    "gamma": 0.995,
+    "n_steps": 512,
+    "batch_size": 64,
+    "ent_coef": 0.01,
+    "n_epochs": 10,
+    "gae_lambda": 0.95,
+    "clip_range": 0.2,
+    "vf_coef": 0.5,
+    "max_grad_norm": 0.5,
+    "target_kl": null
+  },
   "rewards": {"invalid": -0.2}
 }
 ```
+
+Under **Simulation settings → Brain & training**, apply PPO hyperparameters
+before starting a new training session. These values are saved in the run's
+`config.json` and used to construct PPO. Existing checkpoints are not modified;
+CLI resume retains the checkpoint's optimizer and hyperparameters.
+Rollout length and batch size must both be at least 2 for advantage normalization,
+and batch size cannot exceed rollout length (a divisor is recommended).
+
+| Setting | Effect |
+| --- | --- |
+| `learning_rate` | Optimizer step size |
+| `gamma` | Discount for future rewards |
+| `n_steps`, `batch_size` | Experience collected per update and optimization batch size |
+| `ent_coef` | Action-diversity bonus during training |
+| `n_epochs` | Optimization passes over each rollout |
+| `gae_lambda` | Bias/variance tradeoff in advantage estimation |
+| `clip_range` | PPO policy probability-ratio clipping |
+| `vf_coef` | Weight of value-prediction loss |
+| `max_grad_norm` | Gradient magnitude clipping |
+| `target_kl` | Optional early-stop target for rollout optimization; `null` disables it |
+
+If a policy repeatedly sleeps instead of searching for food, increased entropy
+can be an exploration experiment, not a guaranteed fix. Train a new policy and
+evaluate multiple seeds; reward incentives, limited observations, and training
+duration also matter. Hyperparameter changes do not teach an already-loaded brain.
 
 The actions in order are `IDLE`, `MOVE_UP`, `MOVE_DOWN`, `MOVE_LEFT`,
 `MOVE_RIGHT`, `COLLECT`, `EAT`, and `SLEEP`. Each advances one tick. Movement and
 collection cost extra energy and fatigue, and are blocked at or above 85% of
 maximum fatigue by default. Collection stores one Plant Fiber in inventory;
-eating uses one stored unit, adding up to its nutritional value after awake
-metabolism without directly reducing fatigue. Sleep recovers fatigue but
-still consumes energy. An impossible action is an awake no-op with a penalty.
+eating consumes up to `food_units_per_eat` stored units, adding their
+nutritional value after awake metabolism without directly reducing fatigue.
+Sleep recovers fatigue but still consumes energy. An impossible action is an
+awake no-op with a penalty.
 Starvation terminates the episode; reaching the step limit while alive
 truncates it.
 
@@ -171,6 +222,27 @@ The optional dashboard is split into `/backend` and `/frontend`. It observes the
 same headless Gymnasium environment used by the Python tools; the API does not
 reimplement simulation mechanics, and the Python package remains usable without
 FastAPI or Node.js.
+
+In the world view, a rabbit icon marks the agent and a grass tuft marks plant
+fiber. When the rabbit stands on grass, the tuft appears beside it so both
+remain visible.
+
+The dashboard exposes separate Environment, Rabbit Physiology, and Brain &
+Training settings. Food spawn rate is the chance of a spawn event per simulation
+step; event quantities are selected uniformly between the configured bounds.
+Only uniform placement is currently implemented. Spawn and physiology changes
+apply on subsequent simulation steps. Changing world dimensions requires a
+paused simulation and starts a fresh world while preserving the loaded policy.
+Changing perception radius changes the observation shape, so a loaded policy
+is unloaded when the radius is changed (the dashboard labels this
+"Apply & unload policy"; the API requires `?unload_policy=true` on
+`PATCH /simulation/config/brain` or `POST /simulation/config/brain/reset`).
+`POST /simulation/policy/unload` returns to the idle simulation. Brain training
+settings affect new PPO runs;
+they do not edit the weights or optimizer of an existing policy. Settings
+updated through the live dashboard last for the backend process lifetime;
+training runs persist their complete configuration beside each checkpoint in
+`config.json`.
 
 ### Install and run locally
 
@@ -245,8 +317,28 @@ PowerShell from the repository root: `$env:ADAPTIVE_AI_MODELS_DIR = ".\runs"`.
   To add an existing checkpoint, place the `.zip` and its `config.json` together
   in the models directory or a subdirectory, then click **Refresh policies**.
   PPO checkpoints use Python serialization; only add files you trust.
+- **Brain inspector:** Click a rabbit in the world (or use **Open brain
+  inspector** in the agent panel) to open a separate window. Allow popups if
+  your browser blocks it. With a saved PPO MLP policy loaded, it displays the
+  current input values, actor and critic neuron activations, action
+  probabilities, and value estimate. Select a neuron to inspect its bias and
+  strongest incoming weights. This is a read-only preview of what the policy
+  would choose for the displayed state; manual steps still use the chosen manual
+  action. It refreshes while the window is open and can skip steps at high
+  speeds. Inspection is not yet available in the live-training view.
+- **Environment settings:** **Initial food density (%)** uses percentages
+  (enter `40` for 40%). Changing it adjusts food in the current world immediately,
+  adding or removing plants to reach the new density, subject to the maximum food
+  cap. The rabbit, episode, and loaded policy are preserved. The API and saved
+  configuration still use fractions (`0.4` for 40%). Changing other settings does
+  not refill eaten food; normal regeneration still follows the configured spawn
+  rate.
 - **Training:** While the simulation is paused, choose a budget in **Steps** or
-  **Episodes** and click **Start live training**. **Max steps per episode**
+  **Episodes** and click **Start live training**. An optional **Session name**
+  labels the run and its saved checkpoints; individual checkpoint names can
+  still be changed in **Policies**. The name is stored in `training-name.txt`
+  in the run directory, while the technical run ID stays unchanged.
+  **Max steps per episode**
   sets the time limit for this run only; leave it blank to use the current
   world's limit. An episode can still end early if the rabbit starves.
   The dashboard shows both training steps and completed episodes. A step
@@ -264,6 +356,11 @@ Ordinary `train.py` remains headless and independent of the web service.
 
 - `GET /simulation/state` returns the latest immutable snapshot;
   `GET /simulation/config` returns the current environment configuration.
+- `GET /simulation/agents/{agent_id}/brain` returns a read-only current-state
+  PPO MLP inference preview. The corresponding neuron endpoint,
+  `GET /simulation/agents/{agent_id}/brain/neurons/{branch}/{layer_index}/{neuron_index}`,
+  returns the selected neuron's bias and up to five strongest incoming weights.
+  The endpoints require a loaded policy and are unavailable in the training view.
 - `PATCH /simulation/config/metabolism` changes just the supplied metabolic
   parameters between simulation steps; for example, `{"basal_energy_cost": 2}`
   consumes two energy units per awake step before action costs. Omitted values
@@ -277,8 +374,8 @@ Ordinary `train.py` remains headless and independent of the web service.
 - `POST /simulation/start`, `/simulation/pause`, `/simulation/reset`,
   `/simulation/step`, and `/simulation/speed` control the shared simulation.
   Reset accepts an optional JSON `seed`; step takes an action integer from 0 to
-  7 and is rejected with HTTP 409 while running; speed accepts `1`, `2`, `5`,
-  or `10`.
+  7 and is rejected with HTTP 409 while running; speed accepts `1`, `2`, `3`,
+  `5`, `10`, `20`, or `50`.
 - `GET /simulation/policies` lists checkpoint names relative to the configured
   models directory without loading them, including any saved display names.
 - `POST /simulation/policies/name` saves a display name for a checkpoint without
@@ -290,13 +387,14 @@ Ordinary `train.py` remains headless and independent of the web service.
   policies load off the event loop, and are installed only after their Gym
   observation and action spaces match the simulation.
 - `POST /training/start` accepts either `total_steps` or `total_episodes`,
-  plus optional `max_episode_steps` and `seed`, and starts an isolated
+  plus optional `max_episode_steps`, `seed`, and `display_name` (1–80
+  characters after trimming), and starts an isolated
   live PPO run; `POST /training/stop` requests a cooperative stop. Live training
   requires both the `learning` extra and `ADAPTIVE_AI_MODELS_DIR`.
 - `/ws/simulation` sends current snapshots at 10 Hz. It does not own or advance
   the environment; every connected browser observes the same manager. The
   manager runs independently of connected clients, advances at
-  `10 × selected speed` steps per second, and only retains the latest 100
+  `2 × selected speed` steps per second, and only retains the latest 100
   episode
   metrics. There is no queue of stale frames for slow clients.
 

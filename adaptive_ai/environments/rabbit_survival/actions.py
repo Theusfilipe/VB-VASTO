@@ -31,6 +31,7 @@ class ActionOutcome:
     energy_cost: float = 0
     fatigue_gain: float = 0
     nutrition: float = 0
+    food_consumed: int = 0
 
 
 def execute(action: int, rabbit: Rabbit, world: World) -> ActionOutcome:
@@ -38,7 +39,7 @@ def execute(action: int, rabbit: Rabbit, world: World) -> ActionOutcome:
     if not isinstance(action, Integral) or isinstance(action, bool) or not 0 <= action < len(Action):
         return ActionOutcome(None, invalid=True)
     selected = Action(action)
-    cfg = world.config
+    cfg = world.config.physiology
     if selected in MOVES or selected == Action.COLLECT:
         if not rabbit.metabolism.can_be_active:
             return ActionOutcome(selected, invalid=True)
@@ -57,8 +58,14 @@ def execute(action: int, rabbit: Rabbit, world: World) -> ActionOutcome:
         del world.plants[rabbit.position]
         return ActionOutcome(selected, energy_cost=cfg.collect_energy_cost, fatigue_gain=cfg.collect_fatigue_gain)
     if selected == Action.EAT:
-        food = rabbit.inventory.consume(PlantFiber.KIND)
-        if food is None:
+        food = rabbit.inventory.consume_many(
+            PlantFiber.KIND, cfg.food_units_per_eat,
+        )
+        if not food:
             return ActionOutcome(selected, invalid=True)
-        return ActionOutcome(selected, nutrition=food.nutritional_value)
+        return ActionOutcome(
+            selected,
+            nutrition=sum(item.nutritional_value for item in food),
+            food_consumed=len(food),
+        )
     return ActionOutcome(selected)
