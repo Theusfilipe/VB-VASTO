@@ -2,6 +2,13 @@ export type Position = { x: number; y: number };
 
 export type AgentSnapshot = {
   identifier: string;
+  display_name: string;
+  preset_id: string | null;
+  policy_name: string | null;
+  policy_loaded: boolean;
+  policy_error: string | null;
+  active: boolean;
+  cumulative_reward: number;
   position: Position;
   energy: number;
   max_energy: number;
@@ -13,6 +20,15 @@ export type AgentSnapshot = {
   perception_radius: number;
   age: number;
   alive: boolean;
+};
+
+export type RabbitProfile = {
+  schema_version: 1;
+  identifier: string;
+  display_name: string;
+  physiology: RabbitPhysiologyConfig;
+  brain: BrainConfig;
+  model_name: string | null;
 };
 
 export type ResourceSnapshot = {

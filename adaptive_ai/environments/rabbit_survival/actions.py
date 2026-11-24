@@ -3,6 +3,7 @@ from enum import IntEnum
 from numbers import Integral
 
 from adaptive_ai.agents.rabbit import Rabbit
+from adaptive_ai.environments.rabbit_survival.config import RabbitPhysiologyConfig
 from adaptive_ai.environments.rabbit_survival.world import World
 from adaptive_ai.resources.plant_fiber import PlantFiber
 
@@ -34,12 +35,17 @@ class ActionOutcome:
     food_consumed: int = 0
 
 
-def execute(action: int, rabbit: Rabbit, world: World) -> ActionOutcome:
+def execute(
+    action: int,
+    rabbit: Rabbit,
+    world: World,
+    physiology: RabbitPhysiologyConfig | None = None,
+) -> ActionOutcome:
     """Apply position/inventory effects; the environment advances metabolism separately."""
     if not isinstance(action, Integral) or isinstance(action, bool) or not 0 <= action < len(Action):
         return ActionOutcome(None, invalid=True)
     selected = Action(action)
-    cfg = world.config.physiology
+    cfg = physiology or world.config.physiology
     if selected in MOVES or selected == Action.COLLECT:
         if not rabbit.metabolism.can_be_active:
             return ActionOutcome(selected, invalid=True)
@@ -53,7 +59,11 @@ def execute(action: int, rabbit: Rabbit, world: World) -> ActionOutcome:
         return ActionOutcome(selected, energy_cost=cfg.move_energy_cost, fatigue_gain=cfg.move_fatigue_gain)
     if selected == Action.COLLECT:
         plant = world.plants.get(rabbit.position)
-        if plant is None or not rabbit.inventory.add(plant):
+        if plant is None or not rabbit.inventory.add(PlantFiber(
+            quantity=plant.quantity,
+            nutritional_value=cfg.plant_nutrition,
+            position=plant.position,
+        )):
             return ActionOutcome(selected, invalid=True)
         del world.plants[rabbit.position]
         return ActionOutcome(selected, energy_cost=cfg.collect_energy_cost, fatigue_gain=cfg.collect_fatigue_gain)

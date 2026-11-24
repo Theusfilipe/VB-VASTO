@@ -12,7 +12,7 @@ class World:
         self.config = config
         self.rng = rng
         environment = config.environment
-        self.cells = tuple(
+        self.cells: tuple[Position, ...] = tuple(
             (x, y) for y in range(environment.height) for x in range(environment.width)
         )
         self.initial_food_count = ceil(
@@ -24,7 +24,10 @@ class World:
         )
         self.resource_target = min(self.initial_food_count, self.max_food)
         indices = rng.choice(len(self.cells), size=self.resource_target, replace=False)
-        self.plants = {self.cells[i]: self._plant(self.cells[i]) for i in indices}
+        self.plants: dict[Position, PlantFiber] = {}
+        for raw_index in indices:
+            position = self.cells[int(raw_index)]
+            self.plants[position] = self._plant(position)
 
     def contains(self, position: Position) -> bool:
         x, y = position

@@ -108,6 +108,13 @@ class ResourceSnapshot(Schema):
 
 class AgentSnapshot(Schema):
     identifier: UUID
+    display_name: str = "Rabbit"
+    preset_id: UUID | None = None
+    policy_name: str | None = None
+    policy_loaded: bool = False
+    policy_error: str | None = None
+    active: bool = True
+    cumulative_reward: float = 0.0
     position: Position
     energy: float
     max_energy: float
@@ -197,6 +204,7 @@ class SimulationSnapshot(Schema):
 
 class StepRequest(Schema):
     action: int = Field(ge=0, le=7)
+    agent_id: UUID | None = None
 
 
 class ResetRequest(Schema):
@@ -212,6 +220,74 @@ class PolicyRequest(Schema):
         min_length=1, max_length=200,
         pattern=r"^[A-Za-z0-9][A-Za-z0-9_.-]*(?:/[A-Za-z0-9][A-Za-z0-9_.-]*)*\.zip$",
     )
+
+
+class RabbitProfile(Schema):
+    schema_version: Literal[1] = 1
+    identifier: UUID
+    display_name: str = Field(min_length=1, max_length=80)
+    physiology: RabbitPhysiologyConfigSchema = Field(default_factory=RabbitPhysiologyConfigSchema)
+    brain: BrainConfigSchema = Field(default_factory=BrainConfigSchema)
+    model_name: str | None = Field(default=None, min_length=1, max_length=200)
+
+    @field_validator("display_name", mode="before")
+    @classmethod
+    def strip_display_name(cls, value: object) -> object:
+        return value.strip() if isinstance(value, str) else value
+
+    @field_validator("model_name")
+    @classmethod
+    def validate_model_name(cls, value: str | None) -> str | None:
+        if value is not None:
+            PolicyRequest(model_name=value)
+        return value
+
+
+class RabbitCreateRequest(Schema):
+    display_name: str = Field(default="Rabbit", min_length=1, max_length=80)
+    physiology: RabbitPhysiologyConfigSchema = Field(default_factory=RabbitPhysiologyConfigSchema)
+    brain: BrainConfigSchema = Field(default_factory=BrainConfigSchema)
+    model_name: str | None = Field(default=None, min_length=1, max_length=200)
+    preset_id: UUID | None = None
+
+    @field_validator("display_name", mode="before")
+    @classmethod
+    def strip_display_name(cls, value: object) -> object:
+        return value.strip() if isinstance(value, str) else value
+
+    @field_validator("model_name")
+    @classmethod
+    def validate_model_name(cls, value: str | None) -> str | None:
+        if value is not None:
+            PolicyRequest(model_name=value)
+        return value
+
+
+class RabbitDuplicateRequest(Schema):
+    display_name: str | None = Field(default=None, min_length=1, max_length=80)
+
+    @field_validator("display_name", mode="before")
+    @classmethod
+    def strip_display_name(cls, value: object) -> object:
+        return value.strip() if isinstance(value, str) else value
+
+
+class RabbitRenameRequest(Schema):
+    display_name: str = Field(min_length=1, max_length=80)
+
+    @field_validator("display_name", mode="before")
+    @classmethod
+    def strip_display_name(cls, value: object) -> object:
+        return value.strip() if isinstance(value, str) else value
+
+
+class RabbitPresetRenameRequest(Schema):
+    display_name: str = Field(min_length=1, max_length=80)
+
+    @field_validator("display_name", mode="before")
+    @classmethod
+    def strip_display_name(cls, value: object) -> object:
+        return value.strip() if isinstance(value, str) else value
 
 
 class PolicyCatalog(Schema):
@@ -235,6 +311,7 @@ class TrainingRequest(Schema):
     max_episode_steps: int | None = Field(default=None, ge=1, le=10_000)
     seed: int = Field(default=0, ge=0, le=2**32 - 1)
     display_name: str | None = Field(default=None, min_length=1, max_length=80)
+    rabbit_id: UUID | None = None
 
     @field_validator("display_name", mode="before")
     @classmethod

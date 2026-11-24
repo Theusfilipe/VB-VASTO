@@ -125,6 +125,22 @@ h2 { margin: 0; font-size: 15px; font-weight: 600; letter-spacing: -.2px; }
 .config-field b { min-height: 32px; display: flex; align-items: center; color: #4a574d; font-size: 10px; }
 .config-field small { color: #909a92; font-size: 9px; line-height: 1.4; }
 .config-actions { display: flex; flex-wrap: wrap; gap: 7px; padding-top: 13px; }
+.rabbit-management { margin-top: 16px; padding: 19px 21px 16px; }
+.rabbit-roster { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 13px; }
+.rabbit-card { min-width: 150px; display: inline-flex; align-items: center; gap: 9px; padding: 8px 11px; border: 1px solid #e6ebe5; border-radius: 6px; background: #fff; color: #536157; text-align: left; cursor: pointer; }
+.rabbit-card-selected { border-color: #83a28a; background: #f3f7f2; }
+.rabbit-card-icon { width: 25px; height: 25px; flex: 0 0 auto; border-radius: 50%; background: #e9eff3 url("/rabbit.svg") center / 21px no-repeat; }
+.rabbit-card-copy { display: grid; min-width: 0; gap: 2px; }
+.rabbit-card-copy b { overflow: hidden; max-width: 150px; color: #384b3d; font-size: 11px; text-overflow: ellipsis; white-space: nowrap; }
+.rabbit-card-copy small { color: #849087; font-size: 9px; }
+.rabbit-policy-dot { width: 8px; height: 8px; margin-left: auto; border-radius: 50%; background: #d3d9d3; }
+.rabbit-policy-loaded { background: #60916a; box-shadow: 0 0 0 3px #60916a18; }
+.rabbit-management-fields, .rabbit-presets { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 2fr); align-items: end; gap: 12px 18px; margin-top: 15px; padding-top: 14px; border-top: 1px solid #f0f2ef; }
+.rabbit-management-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 7px; }
+.rabbit-management-footer { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; margin-top: 14px; }
+.rabbit-management-footer > span { color: #8a7052; font-size: 10px; }
+.config-scope { margin: 10px 0; color: #728076; font-size: 10px; }
+.config-unsaved { color: #9a6d35; }
 .config-notice { color: #a36c32 !important; }
 
 .metrics-panel { margin-top: 16px; padding: 19px 21px 16px; }
@@ -232,6 +248,7 @@ h2 { margin: 0; font-size: 15px; font-weight: 600; letter-spacing: -.2px; }
   .metrics-grid { grid-template-columns: 1fr; }
   .configuration-panel { padding-right: 13px; padding-left: 13px; }
   .config-fields { grid-template-columns: 1fr; }
+  .rabbit-management-fields, .rabbit-presets { grid-template-columns: 1fr; }
   .policy-card-heading { align-items: start; flex-direction: column; gap: 8px; }
   .policy-name-field { width: 100%; }
   .policy-name-field input { width: 100%; }

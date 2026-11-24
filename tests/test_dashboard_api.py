@@ -1,7 +1,7 @@
 import importlib.util
 import time
 from math import ceil
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 from fastapi.testclient import TestClient
 import pytest
@@ -718,4 +718,223 @@ def test_live_training_streams_snapshots_and_loads_saved_policy(tmp_path, monkey
         assert stopped.json()["status"] == "paused"
         assert (tmp_path / stopped.json()["training_run"] / "ppo_final.zip").is_file()
         assert client.post("/simulation/pause").json()["policy_name"] == checkpoint
+
+
+def test_reset_reactivates_primary_rabbit_after_episode_ends() -> None:
+    with TestClient(app) as client:
+        manager = client.app.state.simulation
+        primary = manager.population.rabbits[manager.env.rabbit.identifier]
+        primary.rabbit.metabolism.energy = 0.5
+
+        ended = client.post("/simulation/step", json={"action": 0})
+        assert ended.status_code == 200, ended.text
+        assert ended.json()["terminated"] is True
+        assert ended.json()["snapshot"]["agents"][0]["active"] is False
+
+        reset = client.post("/simulation/reset", json={"seed": 12})
+        assert reset.status_code == 200, reset.text
+        assert reset.json()["agents"][0]["active"] is True
+        assert reset.json()["agents"][0]["age"] == 0
+        assert reset.json()["agents"][0]["cumulative_reward"] == 0
+        assert client.post("/simulation/step", json={"action": 0}).status_code == 200
+
+
+def test_rabbits_keep_independent_settings_and_share_food() -> None:
+    from adaptive_ai.resources.plant_fiber import PlantFiber
+
+    with TestClient(app) as client:
+        manager = client.app.state.simulation
+        first = client.get("/simulation/state").json()["agents"][0]
+        created = client.post("/simulation/rabbits", json={
+            "display_name": "Clover",
+            "physiology": {
+                "plant_nutrition": 27,
+                "metabolism": {"max_energy": 60},
+            },
+            "brain": {"perception_radius": 2, "gamma": 0.9},
+        })
+        assert created.status_code == 200, created.text
+        second = created.json()
+        assert second["identifier"] != first["identifier"]
+        assert second["display_name"] == "Clover"
+
+        first_config = client.get(
+            f"/simulation/config?rabbit_id={first['identifier']}",
+        ).json()
+        second_config = client.get(
+            f"/simulation/config?rabbit_id={second['identifier']}",
+        ).json()
+        assert first_config["physiology"]["metabolism"]["max_energy"] == 36
+        assert second_config["physiology"]["metabolism"]["max_energy"] == 60
+        assert second_config["physiology"]["plant_nutrition"] == 27
+        assert second_config["brain"]["perception_radius"] == 2
+        assert second_config["brain"]["gamma"] == approx(0.9)
+
+        first_state = manager.population.state(UUID(first["identifier"]))
+        second_state = manager.population.state(UUID(second["identifier"]))
+        plant_position = manager.population.world.cells[0]
+        manager.population.world.plants = {
+            plant_position: PlantFiber(position=plant_position),
+        }
+        first_state.rabbit.position = plant_position
+        second_state.rabbit.position = plant_position
+
+        collected = client.post("/simulation/step", json={
+            "action": 5, "agent_id": first["identifier"],
+        })
+        assert collected.status_code == 200, collected.text
+        assert len(first_state.rabbit.inventory) == 1
+        assert first_state.rabbit.inventory._items[0].nutritional_value == 14
+        assert not manager.population.world.plants
+
+        second_collect = client.post("/simulation/step", json={
+            "action": 5, "agent_id": second["identifier"],
+        })
+        assert second_collect.status_code == 200, second_collect.text
+        assert len(second_state.rabbit.inventory) == 0
+        assert not manager.population.world.plants
+
+        reset = client.post("/simulation/reset", json={"seed": 12}).json()
+        assert {agent["identifier"] for agent in reset["agents"]} == {
+            first["identifier"], second["identifier"],
+        }
+        removed = client.delete(f"/simulation/rabbits/{first['identifier']}")
+        assert removed.status_code == 200, removed.text
+        after_removal = client.get("/simulation/state").json()
+        assert [agent["identifier"] for agent in after_removal["agents"]] == [
+            second["identifier"],
+        ]
+        assert after_removal["resources"] == reset["resources"]
+        assert after_removal["simulation_step"] == reset["simulation_step"]
+
+
+def test_rabbit_presets_persist_and_checkpoint_remains_independent(tmp_path, monkeypatch) -> None:
+    monkeypatch.setenv("ADAPTIVE_AI_MODELS_DIR", str(tmp_path))
+    with TestClient(app) as client:
+        created = client.post("/simulation/rabbits", json={
+            "display_name": "Moss",
+            "physiology": {"plant_nutrition": 31},
+            "brain": {"perception_radius": 3, "gamma": 0.8},
+        })
+        assert created.status_code == 200, created.text
+        rabbit = created.json()
+        checkpoint = tmp_path / "brain.zip"
+        checkpoint.write_bytes(b"checkpoint stays independent")
+        (tmp_path / "config.json").write_text("{}", encoding="utf-8")
+        state = client.app.state.simulation.population.state(UUID(rabbit["identifier"]))
+        state.policy_name = "brain.zip"
+
+        saved = client.post(
+            f"/simulation/rabbits/{rabbit['identifier']}/save-preset",
+        )
+        assert saved.status_code == 200, saved.text
+        preset = saved.json()
+        assert preset["display_name"] == "Moss"
+        assert preset["physiology"]["plant_nutrition"] == 31
+        assert preset["brain"]["perception_radius"] == 3
+        assert preset["model_name"] == "brain.zip"
+        preset_file = tmp_path / "rabbit-presets" / f"{preset['identifier']}.json"
+        assert preset_file.is_file()
+
+        duplicate = client.post(
+            f"/simulation/rabbits/{rabbit['identifier']}/duplicate",
+            json={"display_name": "Moss copy"},
+        )
+        assert duplicate.status_code == 200, duplicate.text
+        assert duplicate.json()["identifier"] != rabbit["identifier"]
+        assert duplicate.json()["policy_name"] == "brain.zip"
+
+        loaded = client.post(
+            f"/simulation/rabbit-presets/{preset['identifier']}/load",
+        )
+        assert loaded.status_code == 200, loaded.text
+        assert loaded.json()["policy_loaded"] is False
+        assert "could not be loaded" in loaded.json()["policy_error"]
+        loaded_config = client.get(
+            f"/simulation/config?rabbit_id={loaded.json()['identifier']}",
+        ).json()
+        assert loaded_config["physiology"]["plant_nutrition"] == 31
+        assert loaded_config["brain"]["perception_radius"] == 3
+
+        renamed = client.post(
+            f"/simulation/rabbit-presets/{preset['identifier']}/rename",
+            json={"display_name": "Meadow Moss"},
+        )
+        assert renamed.status_code == 200, renamed.text
+        assert renamed.json()["display_name"] == "Meadow Moss"
+
+    with TestClient(app) as restarted:
+        persisted = restarted.get("/simulation/rabbit-presets")
+        assert persisted.status_code == 200, persisted.text
+        assert any(item["identifier"] == preset["identifier"] for item in persisted.json())
+        deleted = restarted.delete(f"/simulation/rabbit-presets/{preset['identifier']}")
+        assert deleted.status_code == 200, deleted.text
+        assert checkpoint.read_bytes() == b"checkpoint stays independent"
+
+
+def test_preset_rejects_profile_id_that_does_not_match_filename(tmp_path) -> None:
+    from backend.app.rabbit_presets import PresetStorageError, RabbitPresetStore
+    from backend.app.schemas import RabbitProfile
+
+    storage = tmp_path / "rabbit-presets"
+    storage.mkdir()
+    profile = RabbitProfile(identifier=uuid4(), display_name="Mismatch")
+    (storage / "different-id.json").write_text(
+        profile.model_dump_json(), encoding="utf-8",
+    )
+
+    with pytest.raises(PresetStorageError, match="identifier"):
+        RabbitPresetStore(tmp_path).list()
+
+
+def test_each_rabbit_can_load_a_compatible_saved_policy(tmp_path, monkeypatch) -> None:
+    pytest.importorskip("stable_baselines3")
+    from stable_baselines3 import PPO
+
+    from adaptive_ai.environments.rabbit_survival import RabbitSurvivalConfig, RabbitSurvivalEnv
+    from adaptive_ai.environments.rabbit_survival.config import BrainConfig
+    from adaptive_ai.environments.rabbit_survival.run_config import write_config
+
+    monkeypatch.setenv("ADAPTIVE_AI_MODELS_DIR", str(tmp_path))
+    with TestClient(app) as client:
+        manager = client.app.state.simulation
+        first_id = client.get("/simulation/state").json()["agents"][0]["identifier"]
+        second = client.post("/simulation/rabbits", json={
+            "display_name": "Wide eyes",
+            "brain": {"perception_radius": 2},
+        }).json()
+
+        for directory, radius in (("near", 1), ("far", 2)):
+            run = tmp_path / directory
+            run.mkdir()
+            config = RabbitSurvivalConfig(brain=BrainConfig(perception_radius=radius))
+            env = RabbitSurvivalEnv(config)
+            model = PPO("MlpPolicy", env, n_steps=16, batch_size=8, seed=4, device="cpu")
+            model.save(run / "brain.zip")
+            write_config(run / "config.json", config)
+            env.close()
+
+        for rabbit_id, policy in (
+            (first_id, "near/brain.zip"),
+            (second["identifier"], "far/brain.zip"),
+        ):
+            loaded = client.post(
+                f"/simulation/policy?rabbit_id={rabbit_id}",
+                json={"model_name": policy},
+            )
+            assert loaded.status_code == 200, loaded.text
+            assert next(
+                agent for agent in loaded.json()["agents"]
+                if agent["identifier"] == rabbit_id
+            )["policy_loaded"] is True
+
+        first_brain = client.get(f"/simulation/agents/{first_id}/brain")
+        second_brain = client.get(f"/simulation/agents/{second['identifier']}/brain")
+        assert first_brain.status_code == 200, first_brain.text
+        assert second_brain.status_code == 200, second_brain.text
+        assert len(first_brain.json()["inputs"]) == 12
+        assert len(second_brain.json()["inputs"]) == 20
+        assert manager.population.state(UUID(first_id)).policy is not manager.population.state(
+            UUID(second["identifier"]),
+        ).policy
         assert client.get("/simulation/state").json()["execution_mode"] == "evaluation"

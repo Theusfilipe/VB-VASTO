@@ -1,5 +1,6 @@
 import asyncio
 import logging
+import os
 import subprocess
 import sys
 import time
@@ -9,13 +10,31 @@ from typing import Any, Literal
 from uuid import UUID, uuid4
 
 from adaptive_ai.environments.rabbit_survival import RabbitSurvivalConfig, RabbitSurvivalEnv
-from adaptive_ai.environments.rabbit_survival.actions import Action
+from adaptive_ai.environments.rabbit_survival.config import (
+    BrainConfig,
+    RabbitPhysiologyConfig,
+)
 from adaptive_ai.environments.rabbit_survival.run_config import read_config, write_config
 from adaptive_ai.mechanics.metabolism import MetabolismConfig
 from gymnasium.spaces.utils import flatdim
 
-from backend.app.schemas import BrainNeuron, BrainSnapshot, EpisodeMetric, OperationResult, SimulationSnapshot
-from backend.app.snapshot import snapshot_from_env
+from backend.app.population import RabbitPopulation, RabbitState
+from backend.app.rabbit_presets import RabbitPresetStore
+from backend.app.schemas import (
+    AgentSnapshot,
+    BrainNeuron,
+    BrainSnapshot,
+    EpisodeMetric,
+    OperationResult,
+    Position,
+    RabbitProfile,
+    RabbitPhysiologyConfigSchema,
+    BrainConfigSchema,
+    ResourceSnapshot,
+    SimulationSnapshot,
+    SpeedRequest,
+    WorldDimensions,
+)
 
 logger = logging.getLogger(__name__)
 SNAPSHOT_RATE = 10
@@ -24,17 +43,22 @@ ALLOWED_SPEEDS = (1, 2, 3, 5, 10, 20, 50)
 
 
 class SimulationManager:
-    """Owns the one shared environment and serializes every environment operation."""
+    """Owns one shared world and serializes every population operation."""
 
     def __init__(self) -> None:
         self.config = RabbitSurvivalConfig()
         self.env = RabbitSurvivalEnv(self.config)
         self.observation, _ = self.env.reset(seed=0)
+        self.population = RabbitPopulation(
+            self.config, self.env.np_random, self.env.world, self.env.rabbit,
+        )
+        self._primary.observer = self.env.observer
+        self.models_directory = Path(os.getenv(
+            "ADAPTIVE_AI_MODELS_DIR", str(Path(__file__).resolve().parents[2] / "runs"),
+        )).expanduser().resolve()
         self.episode = 1
-        self.speed: int = 1
+        self.speed: Literal[1, 2, 3, 5, 10, 20, 50] = 1
         self.running = False
-        self.policy: Any = None
-        self.policy_name: str | None = None
         self.metrics: list[EpisodeMetric] = []
         self._lock = asyncio.Lock()
         self._wake = asyncio.Event()
@@ -44,6 +68,38 @@ class SimulationManager:
         self._training_task: asyncio.Task[None] | None = None
         self._training_snapshot: SimulationSnapshot | None = None
         self._training_stop_file: Path | None = None
+
+    @property
+    def _primary(self) -> RabbitState:
+        return next(iter(self.population.rabbits.values()))
+
+    @property
+    def policy(self) -> Any:
+        return self._primary.policy
+
+    @policy.setter
+    def policy(self, value: Any) -> None:
+        self._primary.policy = value
+
+    @property
+    def policy_name(self) -> str | None:
+        return self._primary.policy_name
+
+    @policy_name.setter
+    def policy_name(self, value: str | None) -> None:
+        self._primary.policy_name = value
+
+    def _rabbit_config(self, state: RabbitState) -> RabbitSurvivalConfig:
+        return replace(
+            self.config,
+            environment=self.population.environment,
+            physiology=state.physiology,
+            brain=state.brain,
+            rewards=self.population.rewards,
+        )
+
+    def _rabbit(self, rabbit_id: UUID | None = None) -> RabbitState:
+        return self._primary if rabbit_id is None else self.population.state(rabbit_id)
 
     async def start_runner(self) -> None:
         self._runner = asyncio.create_task(self._run(), name="simulation-runner")
@@ -62,7 +118,7 @@ class SimulationManager:
         async with self._lock:
             self._ensure_training_stopped()
             self._training_snapshot = None
-            if self.env._needs_reset:
+            if self.population.finished():
                 await asyncio.to_thread(self._reset)
             self.running = True
             self._wake.set()
@@ -88,17 +144,19 @@ class SimulationManager:
         async with self._lock:
             self._ensure_training_stopped()
             self._training_snapshot = None
-            self.speed = speed
+            self.speed = SpeedRequest.model_validate({"speed": speed}).speed
             self._wake.set()
             return await asyncio.to_thread(self._snapshot)
 
-    async def step(self, action: int | None = None) -> OperationResult:
+    async def step(
+        self, action: int | None = None, rabbit_id: UUID | None = None,
+    ) -> OperationResult:
         async with self._lock:
             self._ensure_training_stopped()
             self._training_snapshot = None
             if self.running:
                 raise RuntimeError("Pause the simulation before stepping manually")
-            return await asyncio.to_thread(self._advance, action)
+            return await asyncio.to_thread(self._advance, action, rabbit_id)
 
     async def snapshot(self) -> SimulationSnapshot:
         async with self._lock:
@@ -106,43 +164,42 @@ class SimulationManager:
                 return self._training_snapshot
             return await asyncio.to_thread(self._snapshot)
 
-    def _brain_policy(self, agent_id: UUID) -> Any:
+    def _brain_policy(self, agent_id: UUID) -> tuple[RabbitState, Any]:
         if self._training_snapshot is not None:
             raise RuntimeError(
                 "Brain inspection is unavailable in the training view; load a saved policy or return to simulation",
             )
-        if self.env.rabbit.identifier != agent_id:
-            raise LookupError("Rabbit not found; select the current rabbit to inspect its brain")
-        if self.policy is None:
-            raise RuntimeError("No policy is loaded; load a saved policy to inspect its brain")
-        return self.policy
+        state = self.population.state(agent_id)
+        if state.policy is None:
+            raise RuntimeError("No policy is loaded for this rabbit; load a saved policy to inspect its brain")
+        return state, state.policy
 
     async def brain_snapshot(self, agent_id: UUID) -> BrainSnapshot:
         async with self._lock:
-            policy = self._brain_policy(agent_id)
+            state, policy = self._brain_policy(agent_id)
             from backend.app.brain import inspect_brain
 
             return await asyncio.to_thread(
                 inspect_brain,
-                policy, self.observation, self.env.observer.offsets, agent_id,
-                self.policy_name, self.episode, self.env.rabbit.age, self.running,
+                policy, self.population.observation(agent_id), state.observer.offsets, agent_id,
+                state.policy_name, self.episode, state.rabbit.age, self.running,
             )
 
     async def brain_neuron(
         self, agent_id: UUID, branch: Literal["actor", "critic"], layer_index: int, neuron_index: int,
     ) -> BrainNeuron:
         async with self._lock:
-            policy = self._brain_policy(agent_id)
+            state, policy = self._brain_policy(agent_id)
             from backend.app.brain import inspect_neuron
 
             return await asyncio.to_thread(
                 inspect_neuron, policy, branch, layer_index, neuron_index,
-                agent_id, self.policy_name, self.episode,
+                agent_id, state.policy_name, self.episode,
             )
 
-    async def configuration(self) -> dict[str, Any]:
+    async def configuration(self, rabbit_id: UUID | None = None) -> dict[str, Any]:
         async with self._lock:
-            return asdict(self.config)
+            return asdict(self._rabbit_config(self._rabbit(rabbit_id)))
 
     async def update_environment(self, changes: dict[str, Any]) -> dict[str, Any]:
         async with self._lock:
@@ -152,116 +209,301 @@ class SimulationManager:
             return await asyncio.to_thread(self._update_environment, changes)
 
     def _update_environment(self, changes: dict[str, Any]) -> dict[str, Any]:
-        environment = replace(self.config.environment, **changes)
-        updated = replace(self.config, environment=environment)
+        environment = replace(self.population.environment, **changes)
         dimensions_changed = (
-            environment.width != self.config.environment.width
-            or environment.height != self.config.environment.height
+            environment.width != self.population.environment.width
+            or environment.height != self.population.environment.height
         )
         if dimensions_changed:
             if self.running:
                 raise RuntimeError("Pause the simulation before changing world dimensions")
-            self.config = updated
-            self.env.config = updated
+            if environment.width * environment.height < len(self.population.rabbits):
+                raise ValueError("World dimensions must provide one cell per active rabbit")
+            self.population.environment = environment
+            self.config = replace(self.config, environment=environment)
+            self.env.config = self._rabbit_config(self._primary)
             self._reset()
         else:
-            self.observation = self.env.update_configuration(updated)
-            self.config = self.env.config
-        return asdict(self.config)
+            self.population.update_environment(changes)
+            self.config = replace(self.config, environment=environment)
+            self.env.config = self._rabbit_config(self._primary)
+            self.env.world = self.population.world
+            self.observation = self.population.observation(self._primary.rabbit.identifier)
+        return asdict(self._rabbit_config(self._primary))
 
-    async def update_physiology(self, changes: dict[str, Any]) -> dict[str, Any]:
+    async def update_physiology(
+        self, changes: dict[str, Any], rabbit_id: UUID | None = None,
+    ) -> dict[str, Any]:
         async with self._lock:
             self._ensure_training_stopped()
             if self._training_snapshot is not None:
                 raise RuntimeError("Return to the simulation before editing the active rabbit")
-            return await asyncio.to_thread(self._update_physiology, changes)
+            return await asyncio.to_thread(self._update_physiology, changes, rabbit_id)
 
-    def _update_physiology(self, changes: dict[str, Any]) -> dict[str, Any]:
-        updates = dict(changes)
-        if isinstance(updates.get("metabolism"), dict):
-            updates["metabolism"] = replace(
-                self.config.physiology.metabolism, **updates["metabolism"],
-            )
-        physiology = replace(self.config.physiology, **updates)
-        updated = replace(self.config, physiology=physiology)
-        self.observation = self.env.update_configuration(updated)
-        self.config = self.env.config
-        return asdict(self.config)
+    def _update_physiology(
+        self, changes: dict[str, Any], rabbit_id: UUID | None = None,
+    ) -> dict[str, Any]:
+        state = self._rabbit(rabbit_id)
+        physiology = self.population.update_physiology(state.rabbit.identifier, changes)
+        if state is self._primary:
+            self.config = replace(self.config, physiology=physiology)
+            self.env.config = self._rabbit_config(state)
+            self.observation = self.population.observation(state.rabbit.identifier)
+        return asdict(self._rabbit_config(state))
 
     async def update_brain(
         self, changes: dict[str, Any], *, unload_policy: bool = False,
+        rabbit_id: UUID | None = None,
     ) -> dict[str, Any]:
         async with self._lock:
             self._ensure_training_stopped()
             if self._training_snapshot is not None:
                 raise RuntimeError("Return to the simulation before editing brain configuration")
-            return await asyncio.to_thread(self._update_brain, changes, unload_policy)
-
-    def _update_brain(self, changes: dict[str, Any], unload_policy: bool = False) -> dict[str, Any]:
-        brain = replace(self.config.brain, **changes)
-        # The observation length depends on the radius, so a loaded policy cannot consume it.
-        incompatible = (
-            self.policy is not None
-            and brain.perception_radius != self.config.brain.perception_radius
-        )
-        if incompatible and not unload_policy:
-            raise RuntimeError(
-                "The active policy was trained with a perception radius of "
-                f"{self.config.brain.perception_radius}; unload it to change the radius",
+            return await asyncio.to_thread(
+                self._update_brain, changes, unload_policy, rabbit_id,
             )
-        updated = replace(self.config, brain=brain)
-        self.observation = self.env.update_configuration(updated)
-        self.config = self.env.config
-        if incompatible:
-            self._unload_policy()
-        return asdict(self.config)
 
-    async def unload_policy(self) -> SimulationSnapshot:
+    def _update_brain(
+        self, changes: dict[str, Any], unload_policy: bool = False,
+        rabbit_id: UUID | None = None,
+    ) -> dict[str, Any]:
+        state = self._rabbit(rabbit_id)
+        brain = self.population.update_brain(
+            state.rabbit.identifier, changes, unload_policy=unload_policy,
+        )
+        if state is self._primary:
+            self.config = replace(self.config, brain=brain)
+            self.env.config = self._rabbit_config(state)
+            self.env.observer = state.observer
+            self.env.observation_space = state.observer.space
+            self.observation = self.population.observation(state.rabbit.identifier)
+        return asdict(self._rabbit_config(state))
+
+    def _agent_snapshot(self, state: RabbitState) -> AgentSnapshot:
+        rabbit = state.rabbit
+        return AgentSnapshot(
+            identifier=rabbit.identifier,
+            display_name=state.name,
+            preset_id=state.preset_id,
+            policy_name=state.policy_name,
+            policy_loaded=state.policy is not None,
+            policy_error=state.policy_error,
+            active=not state.finished,
+            position=Position(x=rabbit.position[0], y=rabbit.position[1]),
+            energy=rabbit.energy,
+            max_energy=rabbit.max_energy,
+            fatigue=rabbit.fatigue,
+            max_fatigue=rabbit.max_fatigue,
+            inventory=len(rabbit.inventory),
+            inventory_capacity=rabbit.inventory_capacity,
+            current_action=state.current_action,
+            perception_radius=state.brain.perception_radius,
+            age=rabbit.age,
+            alive=rabbit.alive,
+            cumulative_reward=state.cumulative_reward,
+        )
+
+    async def rabbits(self) -> tuple[AgentSnapshot, ...]:
+        async with self._lock:
+            return tuple(self._agent_snapshot(state) for state in self.population.rabbits.values())
+
+    async def create_rabbit(
+        self, name: str, physiology: RabbitPhysiologyConfig, brain: BrainConfig,
+        *, model_name: str | None = None, preset_id: UUID | None = None,
+    ) -> AgentSnapshot:
         async with self._lock:
             self._ensure_training_stopped()
-            self._unload_policy()
+            if self._training_snapshot is not None:
+                raise RuntimeError("Return to the simulation before adding a rabbit")
+            state = self.population.create(
+                name, physiology, brain, policy_name=model_name, preset_id=preset_id,
+            )
+            if len(self.population.rabbits) == 1:
+                self.env.rabbit = state.rabbit
+            identifier = state.rabbit.identifier
+        if model_name is not None:
+            checkpoint = self._trusted_checkpoint(model_name)
+            if checkpoint is None:
+                state.policy_error = f"Assigned checkpoint {model_name} was not found."
+            else:
+                try:
+                    await self.load_policy(checkpoint, model_name, identifier)
+                except (ImportError, OSError, RuntimeError, TypeError, ValueError) as error:
+                    state.policy_error = f"Assigned checkpoint could not be loaded: {error}"
+        return self._agent_snapshot(self.population.state(identifier))
+
+    async def duplicate_rabbit(self, rabbit_id: UUID, name: str | None = None) -> AgentSnapshot:
+        async with self._lock:
+            self._ensure_training_stopped()
+            if self._training_snapshot is not None:
+                raise RuntimeError("Return to the simulation before duplicating a rabbit")
+            source = self.population.state(rabbit_id)
+            state = self.population.create(
+                name or f"{source.name} copy",
+                source.physiology,
+                source.brain,
+                policy=source.policy,
+                policy_name=source.policy_name,
+                policy_error=source.policy_error,
+                preset_id=source.preset_id,
+            )
+            return self._agent_snapshot(state)
+
+    async def rename_rabbit(self, rabbit_id: UUID, name: str) -> AgentSnapshot:
+        async with self._lock:
+            state = self.population.state(rabbit_id)
+            state.name = name
+            return self._agent_snapshot(state)
+
+    async def remove_rabbit(self, rabbit_id: UUID) -> SimulationSnapshot:
+        async with self._lock:
+            self._ensure_training_stopped()
+            if self._training_snapshot is not None:
+                raise RuntimeError("Return to the simulation before removing a rabbit")
+            self.population.remove(rabbit_id)
+            if rabbit_id not in self.population.rabbits:
+                self.env.rabbit = self._primary.rabbit
+                self.env.config = self._rabbit_config(self._primary)
+                self.env.observer = self._primary.observer
+                self.env.observation_space = self._primary.observer.space
+                self.observation = self.population.observation(self._primary.rabbit.identifier)
             return await asyncio.to_thread(self._snapshot)
 
-    def _unload_policy(self) -> None:
-        self.policy = None
-        self.policy_name = None
-        self._training_snapshot = None
-        self.metrics.clear()
+    async def save_rabbit_preset(
+        self, rabbit_id: UUID, name: str | None = None,
+    ) -> RabbitProfile:
+        async with self._lock:
+            state = self.population.state(rabbit_id)
+            profile = RabbitProfile(
+                identifier=uuid4(),
+                display_name=name or state.name,
+                physiology=RabbitPhysiologyConfigSchema.model_validate(asdict(state.physiology)),
+                brain=BrainConfigSchema.model_validate(asdict(state.brain)),
+                model_name=state.policy_name,
+            )
+        return await asyncio.to_thread(RabbitPresetStore(self.models_directory).save, profile, create_only=True)
 
-    async def update_metabolism(self, changes: dict[str, float] | None) -> MetabolismConfig:
+    async def list_rabbit_presets(self) -> tuple[RabbitProfile, ...]:
+        return await asyncio.to_thread(RabbitPresetStore(self.models_directory).list)
+
+    async def rename_rabbit_preset(
+        self, preset_id: UUID, name: str,
+    ) -> RabbitProfile:
+        store = RabbitPresetStore(self.models_directory)
+        profile = await asyncio.to_thread(store.get, preset_id)
+        updated = profile.model_copy(update={"display_name": name})
+        return await asyncio.to_thread(store.save, updated)
+
+    async def delete_rabbit_preset(self, preset_id: UUID) -> None:
+        await asyncio.to_thread(RabbitPresetStore(self.models_directory).delete, preset_id)
+
+    async def load_rabbit_preset(self, preset_id: UUID) -> AgentSnapshot:
+        profile = await asyncio.to_thread(
+            RabbitPresetStore(self.models_directory).get, preset_id,
+        )
+        physiology_values = profile.physiology.model_dump()
+        physiology_values["metabolism"] = MetabolismConfig(**physiology_values["metabolism"])
+        physiology = RabbitPhysiologyConfig(**physiology_values)
+        brain = BrainConfig(**profile.brain.model_dump())
+        state = await self._create_from_preset(profile, physiology, brain)
+        if profile.model_name:
+            model_path = self._trusted_checkpoint(profile.model_name)
+            try:
+                if model_path is None:
+                    raise FileNotFoundError(f"Assigned checkpoint {profile.model_name} was not found")
+                checkpoint_config = await asyncio.to_thread(
+                    read_config, model_path.with_name("config.json"),
+                )
+                if checkpoint_config.brain.perception_radius != brain.perception_radius:
+                    raise ValueError(
+                        "Assigned checkpoint has a different perception radius; "
+                        "the profile settings were preserved and no policy was loaded",
+                    )
+                await self.load_policy(model_path, profile.model_name, state.rabbit.identifier)
+            except (ImportError, OSError, RuntimeError, TypeError, ValueError) as error:
+                state.policy_error = f"Assigned checkpoint could not be loaded: {error}"
+                logger.warning("Rabbit preset %s has an unavailable checkpoint: %s", preset_id, error)
+        return self._agent_snapshot(state)
+
+    def _trusted_checkpoint(self, model_name: str) -> Path | None:
+        root = self.models_directory.resolve()
+        checkpoint = (root / model_name).resolve()
+        config = checkpoint.with_name("config.json").resolve()
+        if (
+            not checkpoint.is_relative_to(root)
+            or not config.is_relative_to(root)
+            or not checkpoint.is_file()
+            or not config.is_file()
+        ):
+            return None
+        return checkpoint
+
+    async def _create_from_preset(
+        self, profile: RabbitProfile, physiology: RabbitPhysiologyConfig, brain: BrainConfig,
+    ) -> RabbitState:
+        async with self._lock:
+            self._ensure_training_stopped()
+            if self._training_snapshot is not None:
+                raise RuntimeError("Return to the simulation before loading a rabbit preset")
+            state = self.population.create(
+                profile.display_name, physiology, brain,
+                policy_name=profile.model_name, preset_id=profile.identifier,
+            )
+            return state
+
+    async def unload_policy(self, rabbit_id: UUID | None = None) -> SimulationSnapshot:
+        async with self._lock:
+            self._ensure_training_stopped()
+            self._unload_policy(rabbit_id)
+            return await asyncio.to_thread(self._snapshot)
+
+    def _unload_policy(self, rabbit_id: UUID | None = None) -> None:
+        state = self._rabbit(rabbit_id)
+        state.policy = None
+        state.policy_name = None
+        state.policy_error = None
+        self._training_snapshot = None
+
+    async def update_metabolism(
+        self, changes: dict[str, float] | None, rabbit_id: UUID | None = None,
+    ) -> MetabolismConfig:
         physiology = await self.update_physiology({
             "metabolism": asdict(MetabolismConfig()) if changes is None else changes,
-        })
+        }, rabbit_id)
         return MetabolismConfig(**physiology["physiology"]["metabolism"])
 
-    async def load_policy(self, model_path: Path, model_name: str) -> SimulationSnapshot:
+    async def load_policy(
+        self, model_path: Path, model_name: str, rabbit_id: UUID | None = None,
+    ) -> SimulationSnapshot:
         async with self._lock:
-            config = self.config
+            state = self._rabbit(rabbit_id)
+            identifier = state.rabbit.identifier
+            config = self._rabbit_config(state)
         candidate = await asyncio.to_thread(self._prepare_policy, model_path, config)
         candidate_env = candidate[0]
-        installed = False
         try:
             async with self._lock:
                 self._ensure_training_stopped()
-                if self.config != config:
+                state = self.population.state(identifier)
+                latest_config = self._rabbit_config(state)
+                if latest_config != config:
                     await asyncio.to_thread(candidate_env.close)
                     candidate = await asyncio.to_thread(
-                        self._prepare_policy, model_path, self.config,
+                        self._prepare_policy, model_path, latest_config,
                     )
                     candidate_env = candidate[0]
                 snapshot = await asyncio.to_thread(
-                    self._install_policy, *candidate, model_name,
+                    self._install_policy, candidate[2], candidate[3],
+                    model_name, identifier,
                 )
-                installed = True
                 return snapshot
         finally:
-            if not installed:
-                await asyncio.to_thread(candidate_env.close)
+            await asyncio.to_thread(candidate_env.close)
 
     async def start_live_training(
         self, total_steps: int | None, seed: int, models_directory: Path, *,
         total_episodes: int | None = None, max_episode_steps: int | None = None,
-        display_name: str | None = None,
+        display_name: str | None = None, rabbit_id: UUID | None = None,
     ) -> SimulationSnapshot:
         async with self._lock:
             self._ensure_training_stopped()
@@ -269,10 +511,11 @@ class SimulationManager:
                 raise RuntimeError("Pause the simulation before starting live training")
             run_name = f"live-{uuid4().hex[:12]}"
             output = models_directory / run_name
-            config = self.config if max_episode_steps is None else replace(
-                self.config,
+            state = self._rabbit(rabbit_id)
+            config = self._rabbit_config(state) if max_episode_steps is None else replace(
+                self._rabbit_config(state),
                 environment=replace(
-                    self.config.environment,
+                    self.population.environment,
                     max_episode_steps=max_episode_steps,
                 ),
             )
@@ -386,6 +629,7 @@ class SimulationManager:
                 ),
             })
         self._training_process = None
+        self._training_task = None
 
     def _ensure_training_stopped(self) -> None:
         if self._training_task is not None and not self._training_task.done():
@@ -393,27 +637,48 @@ class SimulationManager:
 
     def _reset(self, seed: int | None = None) -> SimulationSnapshot:
         self._training_snapshot = None
+        primary = self._primary
         self.observation, _ = self.env.reset(seed=seed)
+        self.env.rabbit.identifier = primary.rabbit.identifier
+        self.population.reset(
+            self.env.np_random, self.env.world, first_rabbit=self.env.rabbit,
+        )
+        self.env.config = self._rabbit_config(primary)
+        self.env.observer = primary.observer
+        self.env.observation_space = primary.observer.space
+        self.observation = self.population.observation(primary.rabbit.identifier)
         self.episode += 1
         return self._snapshot()
 
-    def _advance(self, action: int | None = None) -> OperationResult:
-        if self.env._needs_reset:
+    def _advance(
+        self, action: int | None = None, rabbit_id: UUID | None = None,
+    ) -> OperationResult:
+        if self.population.finished():
             raise RuntimeError("Episode has ended; reset the simulation before stepping")
-        if action is None:
-            if self.policy is None:
-                action = int(Action.IDLE)
-            else:
-                predicted, _ = self.policy.predict(self.observation, deterministic=True)
-                action = int(predicted.item() if hasattr(predicted, "item") else predicted)
-        self.observation, reward, terminated, truncated, info = self.env.step(action)
-        if terminated or truncated:
-            self._record_metric(info)
-        if (terminated or truncated) and self.running:
+        state = self._rabbit(rabbit_id)
+        if action is not None and state.finished:
+            raise RuntimeError("The selected rabbit has finished this episode")
+        results = self.population.tick(action, state.rabbit.identifier if action is not None else None)
+        for _, _, terminated, truncated, info in results:
+            if terminated or truncated:
+                self._record_metric(info)
+        self.observation = self.population.observation(self._primary.rabbit.identifier)
+        finished = all(item[2] or item[3] for item in results) and self.population.finished()
+        all_terminated = self.population.finished() and all(
+            not result_state.rabbit.alive for result_state, _, _, _, _ in results
+        )
+        all_truncated = self.population.finished() and not all_terminated
+        selected = next(
+            (item for item in results if item[0].rabbit.identifier == state.rabbit.identifier),
+            None,
+        )
+        reward = None if selected is None else selected[1]
+        if finished and self.running:
             self._reset()
         snapshot = self._snapshot()
         result = OperationResult(
-            snapshot=snapshot, reward=reward, terminated=terminated, truncated=truncated,
+            snapshot=snapshot, reward=reward, terminated=all_terminated,
+            truncated=all_truncated,
         )
         return result
 
@@ -432,13 +697,29 @@ class SimulationManager:
         self.metrics = self.metrics[-100:]
 
     def _snapshot(self) -> SimulationSnapshot:
-        return snapshot_from_env(
-            self.env,
+        states = tuple(self.population.rabbits.values())
+        has_policy = any(state.policy is not None for state in states)
+        return SimulationSnapshot(
+            dimensions=WorldDimensions(
+                width=self.population.environment.width,
+                height=self.population.environment.height,
+            ),
             episode=self.episode,
-            running=self.running,
+            status="running" if self.running else "paused",
             speed=self.speed,
-            metrics=self.metrics,
-            execution_mode="evaluation" if self.policy is not None else "simulation",
+            simulation_step=self.population.simulation_step,
+            execution_mode="evaluation" if has_policy else "simulation",
+            resources=tuple(
+                ResourceSnapshot(
+                    kind=resource.resource_type,
+                    position=Position(x=x, y=y),
+                    quantity=resource.quantity,
+                )
+                for (x, y), resource in sorted(self.population.world.plants.items())
+            ),
+            agents=tuple(self._agent_snapshot(state) for state in states),
+            cumulative_reward=sum(state.cumulative_reward for state in states),
+            metrics=tuple(self.metrics),
             policy_name=self.policy_name,
         )
 
@@ -469,16 +750,22 @@ class SimulationManager:
         return candidate_env, observation, model, config
 
     def _install_policy(
-        self, candidate_env: RabbitSurvivalEnv, observation: Any, model: Any,
-        config: RabbitSurvivalConfig, model_name: str,
+        self, model: Any, config: RabbitSurvivalConfig,
+        model_name: str, rabbit_id: UUID,
     ) -> SimulationSnapshot:
-        self.env.close()
-        self.env = candidate_env
-        self.config = config
-        self.observation = observation
-        self.policy = model
-        self.policy_name = model_name
-        self._training_snapshot = None
-        self.episode += 1
-        self.metrics.clear()
+        state = self.population.state(rabbit_id)
+        if state.brain.perception_radius != config.brain.perception_radius:
+            from adaptive_ai.environments.rabbit_survival.observations import LocalObservation
+
+            state.observer = LocalObservation(config.brain.perception_radius)
+        state.brain = config.brain
+        state.policy = model
+        state.policy_name = model_name
+        state.policy_error = None
+        if state is self._primary:
+            self.config = replace(self.config, brain=config.brain)
+            self.env.config = self._rabbit_config(state)
+            self.env.observer = state.observer
+            self.env.observation_space = state.observer.space
+            self.observation = self.population.observation(rabbit_id)
         return self._snapshot()

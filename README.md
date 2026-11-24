@@ -211,38 +211,52 @@ under the default settings.
   and handle run configuration. `visualization/` consumes simulation state and
   monitor data without changing them.
 
-New environments can provide their own sensors, actions, and rewards without
-changing PPO. External game adapters should implement the same environment
-interface. Multiple agents, external transports, and other learning algorithms
-are outside this milestone.
+The Gymnasium adapter remains single-rabbit for backward-compatible PPO
+training and evaluation. The dashboard runtime advances a population of
+independently configured rabbits against one shared world, reusing the same
+actions, observations, and reward mechanics.
 
 ## Web simulation dashboard
 
 The optional dashboard is split into `/backend` and `/frontend`. It observes the
-same headless Gymnasium environment used by the Python tools; the API does not
-reimplement simulation mechanics, and the Python package remains usable without
-FastAPI or Node.js.
+same rabbit-survival mechanics used by the Python tools. Its shared-world
+population runtime reuses the environment's world, action, observation, and
+reward modules; the Gymnasium adapter remains single-rabbit for PPO. The Python
+package remains usable without FastAPI or Node.js.
 
 In the world view, a rabbit icon marks the agent and a grass tuft marks plant
 fiber. When the rabbit stands on grass, the tuft appears beside it so both
 remain visible.
 
-The dashboard exposes separate Environment, Rabbit Physiology, and Brain &
-Training settings. Food spawn rate is the chance of a spawn event per simulation
+The dashboard supports adding, selecting, renaming, duplicating, and removing
+rabbits. Each rabbit has independent physiology and brain-training settings,
+and can use its own saved PPO checkpoint. Rabbits without an assigned policy
+remain usable under manual control or idle simulation. Environment settings
+and food resources are shared. The existing `/simulation/config` endpoints
+remain available; requests without a `rabbit_id` target the primary (first
+active) rabbit for compatibility.
+
+Rabbit presets persist as versioned JSON files under
+`ADAPTIVE_AI_MODELS_DIR/rabbit-presets/` (or `runs/rabbit-presets/` when the
+environment variable is unset). Presets store physiology and training settings
+plus an optional reference to an existing checkpoint; they do not copy or
+delete PPO weights. Existing checkpoint `config.json` files and policy names
+remain unchanged. The initial rabbit starts with the existing default
+configuration, and users can save it as a preset. Older clients that send
+global settings requests continue to configure the primary rabbit.
+
+Food spawn rate is the chance of a spawn event per simulation
 step; event quantities are selected uniformly between the configured bounds.
 Only uniform placement is currently implemented. Spawn and physiology changes
 apply on subsequent simulation steps. Changing world dimensions requires a
-paused simulation and starts a fresh world while preserving the loaded policy.
-Changing perception radius changes the observation shape, so a loaded policy
-is unloaded when the radius is changed (the dashboard labels this
-"Apply & unload policy"; the API requires `?unload_policy=true` on
-`PATCH /simulation/config/brain` or `POST /simulation/config/brain/reset`).
-`POST /simulation/policy/unload` returns to the idle simulation. Brain training
-settings affect new PPO runs;
-they do not edit the weights or optimizer of an existing policy. Settings
-updated through the live dashboard last for the backend process lifetime;
-training runs persist their complete configuration beside each checkpoint in
-`config.json`.
+paused simulation and starts a fresh world while preserving rabbit identities
+and assigned policies. Changing a rabbit's perception radius changes its
+observation shape, so an incompatible loaded policy must be unloaded before
+applying the change. Brain-training settings affect new PPO runs; they do not
+edit the weights or optimizer of an existing policy. Unpreserved live settings
+last for the backend process lifetime; rabbit presets persist across restarts.
+Training runs continue to persist their complete configuration beside each
+checkpoint in `config.json`.
 
 ### Install and run locally
 

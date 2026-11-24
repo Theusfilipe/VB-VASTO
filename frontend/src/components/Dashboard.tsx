@@ -4,9 +4,10 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { WorldCanvas } from "@/components/WorldCanvas";
 import { ConfigurationPanel } from "@/components/ConfigurationPanel";
 import { TrainingMetrics } from "@/components/TrainingMetrics";
+import { RabbitManagementPanel } from "@/components/RabbitManagementPanel";
 import { TopNavigation } from "@/components/TopNavigation";
 import { API_URL, WS_URL } from "@/lib/types";
-import type { AgentSnapshot, PolicyCatalog, SimulationConfig, SimulationSnapshot } from "@/lib/types";
+import type { AgentSnapshot, PolicyCatalog, RabbitProfile, SimulationConfig, SimulationSnapshot } from "@/lib/types";
 
 const ACTIONS = ["Idle", "Move up", "Move down", "Move left", "Move right", "Collect", "Eat", "Sleep"];
 const speeds = [1, 2, 3, 5, 10, 20, 50] as const;
@@ -35,13 +36,13 @@ function StatBar({ label, value, max, tone }: { label: string; value: number; ma
   );
 }
 
-function Inspector({ agent, reward }: { agent: AgentSnapshot | undefined; reward: number }) {
+function Inspector({ agent }: { agent: AgentSnapshot | undefined }) {
   if (!agent) {
     return <div className="inspector-empty">Select an agent in the world to inspect its state.</div>;
   }
   return (
     <div className="inspector-content">
-      <div className="agent-name"><span className="agent-avatar" aria-hidden="true" /><div><b>Rabbit</b><span>{agent.alive ? "Alive" : "Deceased"}</span></div></div>
+      <div className="agent-name"><span className="agent-avatar" aria-hidden="true" /><div><b>{agent.display_name}</b><span>{agent.active ? "Active" : agent.alive ? "Episode complete" : "Deceased"}</span></div></div>
       <p className="agent-id" title={agent.identifier}>{agent.identifier}</p>
       <StatBar label="Energy" value={agent.energy} max={agent.max_energy} tone="energy" />
       <StatBar label="Fatigue" value={agent.fatigue} max={agent.max_fatigue} tone="fatigue" />
@@ -50,7 +51,7 @@ function Inspector({ agent, reward }: { agent: AgentSnapshot | undefined; reward
         <div><span>Inventory</span><b>{agent.inventory} / {agent.inventory_capacity} fiber</b></div>
         <div><span>Current action</span><b>{agent.current_action.replaceAll("_", " ")}</b></div>
         <div><span>Age</span><b>{agent.age} steps</b></div>
-        <div><span>Cumulative reward</span><b>{reward.toFixed(2)}</b></div>
+        <div><span>Cumulative reward</span><b>{agent.cumulative_reward.toFixed(2)}</b></div>
         <div><span>Perception</span><b>{agent.perception_radius} cells</b></div>
       </div>
     </div>
@@ -59,8 +60,12 @@ function Inspector({ agent, reward }: { agent: AgentSnapshot | undefined; reward
 
 export function Dashboard() {
   const [snapshot, setSnapshot] = useState<SimulationSnapshot | null>(null);
-  const [config, setConfig] = useState<SimulationConfig | null>(null);
+  const [rabbitConfigs, setRabbitConfigs] = useState<Record<string, SimulationConfig>>({});
+  const [lastConfig, setLastConfig] = useState<SimulationConfig | null>(null);
+  const [configRabbitId, setConfigRabbitId] = useState<string | null>(null);
+  const [configDirty, setConfigDirty] = useState(false);
   const [selectedAgent, setSelectedAgent] = useState<string | null>(null);
+  const [presets, setPresets] = useState<RabbitProfile[]>([]);
   const [action, setAction] = useState(0);
   const [seed, setSeed] = useState("0");
   const [trainingSteps, setTrainingSteps] = useState("150000");
@@ -69,7 +74,7 @@ export function Dashboard() {
   const [trainingEpisodeLimit, setTrainingEpisodeLimit] = useState("");
   const [trainingSeed, setTrainingSeed] = useState("0");
   const [trainingName, setTrainingName] = useState("");
-  const [policyName, setPolicyName] = useState("");
+  const [policyChoices, setPolicyChoices] = useState<Record<string, string>>({});
   const [catalog, setCatalog] = useState<PolicyCatalog | null>(null);
   const [catalogError, setCatalogError] = useState<string | null>(null);
   const [catalogRevision, setCatalogRevision] = useState(0);
@@ -142,13 +147,9 @@ export function Dashboard() {
     let retryTimer: ReturnType<typeof setTimeout>;
     let socket: WebSocket | null = null;
     let delay = 400;
-    void Promise.all([
-      request<SimulationSnapshot>("/simulation/state"),
-      request<SimulationConfig>("/simulation/config"),
-    ]).then(([state, settings]) => {
+    void request<SimulationSnapshot>("/simulation/state").then((state) => {
       if (!active) return;
       updateSnapshot(state);
-      setConfig(settings);
       setError(null);
     }).catch((reason: unknown) => {
       if (active) setError(reason instanceof Error ? reason.message : "Cannot reach the simulation API.");
@@ -191,6 +192,65 @@ export function Dashboard() {
     () => snapshot?.agents.find((agent) => agent.identifier === selectedAgent),
     [snapshot, selectedAgent],
   );
+  const policyName = selectedAgent
+    ? policyChoices[selectedAgent] ?? selected?.policy_name ?? ""
+    : "";
+  const config = selectedAgent ? rabbitConfigs[selectedAgent] ?? lastConfig : lastConfig;
+  const configLoaded = selectedAgent !== null && configRabbitId === selectedAgent
+    && rabbitConfigs[selectedAgent] !== undefined;
+
+  useEffect(() => {
+    let active = true;
+    if (!selectedAgent) return () => { active = false; };
+    void request<SimulationConfig>(
+      `/simulation/config?rabbit_id=${encodeURIComponent(selectedAgent)}`,
+    ).then((settings) => {
+      if (!active) return;
+      setRabbitConfigs((current) => ({ ...current, [selectedAgent]: settings }));
+      setLastConfig(settings);
+      setConfigRabbitId(selectedAgent);
+    }).catch((reason: unknown) => {
+      if (active) setError(reason instanceof Error ? reason.message : "Could not load rabbit settings.");
+    });
+    return () => { active = false; };
+  }, [selectedAgent]);
+
+  useEffect(() => {
+    let active = true;
+    void request<RabbitProfile[]>("/simulation/rabbit-presets").then((next) => {
+      if (active) setPresets(next);
+    }).catch((reason: unknown) => {
+      if (active) setError(reason instanceof Error ? reason.message : "Could not load rabbit presets.");
+    });
+    return () => { active = false; };
+  }, []);
+
+  const handlePopulationSnapshot = useCallback((
+    next: SimulationSnapshot,
+    nextSelectedId?: string,
+  ) => {
+    updateSnapshot(next);
+    if (nextSelectedId) setSelectedAgent(nextSelectedId);
+  }, [updateSnapshot]);
+
+  const handleConfigChange = useCallback((updated: SimulationConfig) => {
+    setRabbitConfigs((current) => {
+      const withSharedEnvironment = Object.fromEntries(
+        Object.entries(current).map(([identifier, settings]) => [
+          identifier, { ...settings, environment: updated.environment },
+        ]),
+      );
+      return selectedAgent
+        ? { ...withSharedEnvironment, [selectedAgent]: updated }
+        : withSharedEnvironment;
+    });
+    setLastConfig(updated);
+    if (selectedAgent) setConfigRabbitId(selectedAgent);
+  }, [selectedAgent]);
+
+  const handleDirtyChange = useCallback((dirty: boolean) => {
+    setConfigDirty(dirty);
+  }, []);
 
   async function control(path: string, body?: unknown) {
     const trainingRequestType = path === "/training/start" ? "starting"
@@ -205,7 +265,14 @@ export function Dashboard() {
       const result = await request<SimulationSnapshot | { snapshot: SimulationSnapshot }>(path, body ?? {});
       updateSnapshot("snapshot" in result ? result.snapshot : result);
       if (path.startsWith("/simulation/policy")) {
-        setConfig(await request<SimulationConfig>("/simulation/config"));
+        if (selectedAgent) {
+          const settings = await request<SimulationConfig>(
+            `/simulation/config?rabbit_id=${encodeURIComponent(selectedAgent)}`,
+          );
+          setRabbitConfigs((current) => ({ ...current, [selectedAgent]: settings }));
+          setLastConfig(settings);
+          setConfigRabbitId(selectedAgent);
+        }
       }
     } catch (reason) {
       const message = reason instanceof Error ? reason.message.trim() : "";
@@ -224,7 +291,7 @@ export function Dashboard() {
   const liveTraining = snapshot?.execution_mode === "training";
   const trainingRunning = running && liveTraining;
   const completedRun = liveTraining && !running ? snapshot?.training_run : null;
-  const activePolicy = snapshot?.policy_name;
+  const activePolicy = selected?.policy_name;
   const blocked = !snapshot || busy;
   const totalSteps = Number(trainingSteps);
   const totalEpisodes = Number(trainingEpisodes);
@@ -251,11 +318,6 @@ export function Dashboard() {
       if (!active) return;
       setCatalog(next);
       setCatalogError(null);
-      setPolicyName((current) => {
-        const latest = `${completedRun}/ppo_final.zip`;
-        if (completedRun && next.policies.includes(latest)) return latest;
-        return next.policies.includes(current) ? current : "";
-      });
     }).catch((reason: unknown) => {
       if (active) setCatalogError(reason instanceof Error ? reason.message : "Could not list saved policies.");
     });
@@ -293,30 +355,32 @@ export function Dashboard() {
           <div className="controls">
             <section className="control-section" aria-labelledby="manual-heading">
               <h3 id="manual-heading">Manual control</h3>
-              <p>While paused, choose an action and apply it once. The loaded policy is not used for manual steps.</p>
+              <p>Choose an action for {selected?.display_name ?? "the selected rabbit"}. Other rabbits use their assigned policies or idle.</p>
               <div className="control-row">
                 <select className="action-select" aria-label="Action for manual step" value={action} onChange={(event) => setAction(Number(event.target.value))} disabled={blocked || running || liveTraining}>{ACTIONS.map((name, index) => <option value={index} key={name}>{name}</option>)}</select>
-                <button className="button button-outline" disabled={blocked || running || liveTraining || snapshot?.agents[0]?.alive === false} onClick={() => void control("/simulation/step", { action })}>Step once</button>
+                <button className="button button-outline" disabled={blocked || running || liveTraining || !selected?.active || !selected.alive} onClick={() => void control("/simulation/step", { action, agent_id: selectedAgent })}>Step once</button>
                 <label>World seed <input value={seed} inputMode="numeric" onChange={(event) => setSeed(event.target.value)} disabled={blocked || running || liveTraining} /></label>
                 <button className="button button-outline" disabled={blocked || running || liveTraining} onClick={() => void control("/simulation/reset", { seed: seed === "" ? null : Number(seed) })}>Reset world</button>
               </div>
-              {!liveTraining && !running && snapshot?.agents[0]?.alive === false && <p>Reset the world to start a new episode.</p>}
+              {!liveTraining && !running && selected && !selected.active && <p>Reset the world to start a new episode.</p>}
             </section>
             <section className="control-section" aria-labelledby="simulation-heading">
               <h3 id="simulation-heading">Run simulation</h3>
-              <p>{liveTraining ? "Load a saved policy or return to the simulation before running it." : activePolicy ? <>Active policy: <strong>{catalog?.names[activePolicy] ?? activePolicy}</strong>. The simulation runs it without further training.</> : "No policy loaded. The idle simulation advances time without moving the rabbit or training it."}</p>
+              <p>{liveTraining ? "Load a saved policy or return to the simulation before running it." : activePolicy ? <>Selected rabbit policy: <strong>{catalog?.names[activePolicy] ?? activePolicy}</strong>. Other rabbits use their own assigned brains.</> : "Rabbits without assigned policies idle unless manually controlled."}</p>
               <div className="control-row">
                 <button className="button button-primary" disabled={blocked || running || liveTraining} onClick={() => void control("/simulation/start")}>{activePolicy ? "Run policy" : "Run idle simulation"}</button>
                 <button className="button button-outline" disabled={blocked || !running || liveTraining} onClick={() => void control("/simulation/pause")}>Pause simulation</button>
                 <div className="speed-control"><span>SPEED</span><div>{speeds.map((speed) => <button key={speed} disabled={blocked || liveTraining} onClick={() => void control("/simulation/speed", { speed })} className={snapshot?.speed === speed ? "speed-active" : ""} aria-pressed={snapshot?.speed === speed}>{speed}×</button>)}</div></div>
               </div>
               <div className="control-row">
-                <select className="action-select policy-select" aria-label="Saved policy" value={policyName} onChange={(event) => setPolicyName(event.target.value)} disabled={blocked || running || !catalog?.policies.length}>
+                <select className="action-select policy-select" aria-label={`Saved policy for ${selected?.display_name ?? "rabbit"}`} value={policyName} onChange={(event) => {
+                  if (selectedAgent) setPolicyChoices((current) => ({ ...current, [selectedAgent]: event.target.value }));
+                }} disabled={blocked || running || !catalog?.policies.length}>
                   <option value="">Select a saved policy</option>
                   {catalog?.policies.map((name) => <option key={name} value={name}>{catalog.names[name] ? `${catalog.names[name]} · ${name}` : name}</option>)}
                 </select>
-                <button className="button button-outline" disabled={blocked || running || !policyName} onClick={() => void control("/simulation/policy", { model_name: policyName })}>Load policy</button>
-                <button className="button button-outline" disabled={blocked || running || !activePolicy} onClick={() => void control("/simulation/policy/unload")}>Unload policy</button>
+                <button className="button button-outline" disabled={blocked || running || !policyName || !selectedAgent} onClick={() => void control(`/simulation/policy?rabbit_id=${encodeURIComponent(selectedAgent ?? "")}`, { model_name: policyName })}>Load policy</button>
+                <button className="button button-outline" disabled={blocked || running || !activePolicy || !selectedAgent} onClick={() => void control(`/simulation/policy/unload?rabbit_id=${encodeURIComponent(selectedAgent ?? "")}`)}>Unload policy</button>
                 <button className="button button-outline" onClick={() => setCatalogRevision((current) => current + 1)}>Refresh policies</button>
               </div>
               <p>Loading a policy uses its saved perception radius while keeping the configured environment and rabbit physiology. Unload it, or apply a new radius under Brain &amp; training, to change the perception radius.</p>
@@ -341,6 +405,7 @@ export function Dashboard() {
                     max_episode_steps: episodeLimit,
                     seed: parsedTrainingSeed,
                     ...(trainingName.trim() ? { display_name: trainingName.trim() } : {}),
+                    ...(selectedAgent ? { rabbit_id: selectedAgent } : {}),
                   })}>{trainingRequest === "starting" ? "Starting training…" : "Start live training"}</button>}
                 {completedRun && <button className="button button-outline" disabled={blocked} onClick={() => void control("/simulation/pause")}>Return to simulation</button>}
               </div>
@@ -354,19 +419,34 @@ export function Dashboard() {
         </div>
 
         <aside className="panel inspector-panel">
-          <div className="panel-header"><div><p className="section-label">ENTITY STATE</p><h2>Agent inspector</h2></div><span className="count-badge">{snapshot?.agents.length ?? 0} AGENT</span></div>
-          <Inspector agent={selected} reward={snapshot?.cumulative_reward ?? 0} />
+          <div className="panel-header"><div><p className="section-label">ENTITY STATE</p><h2>Rabbit inspector</h2></div><span className="count-badge">{snapshot?.agents.length ?? 0} RABBITS</span></div>
+          <Inspector agent={selected} />
           {selected && <button className="button button-outline" onClick={() => openBrain(selected.identifier)}>Open brain inspector</button>}
           <div className="inspector-foot"><span>WORLD RESOURCES</span><b>{snapshot?.resources.reduce((sum, item) => sum + item.quantity, 0) ?? 0} fiber units</b></div>
         </aside>
       </section>
 
-      {config && <ConfigurationPanel
+      {snapshot && <RabbitManagementPanel
+        rabbits={snapshot.agents}
+        selectedId={selectedAgent}
+        presets={presets}
+        hasUnsavedConfig={configDirty}
+        onSelect={setSelectedAgent}
+        onSnapshot={handlePopulationSnapshot}
+        onPresetsChange={setPresets}
+        onError={setError}
+      />}
+
+      {snapshot && selected && config && <ConfigurationPanel
+        rabbitId={selected.identifier}
+        rabbitName={selected.display_name}
+        configLoaded={configLoaded}
         config={config}
         running={running ?? false}
-        policyLoaded={Boolean(activePolicy)}
+        policyLoaded={selected.policy_loaded}
         configLocked={liveTraining}
-        onConfigChange={setConfig}
+        onConfigChange={handleConfigChange}
+        onDirtyChange={handleDirtyChange}
         onError={setError}
       />}
 

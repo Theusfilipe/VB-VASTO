@@ -1,6 +1,6 @@
 "use client";
 
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { API_URL } from "@/lib/types";
 import type {
   BrainConfig,
@@ -10,11 +10,15 @@ import type {
 } from "@/lib/types";
 
 type Props = {
+  rabbitId: string;
+  rabbitName: string;
+  configLoaded: boolean;
   config: SimulationConfig;
   running: boolean;
   policyLoaded: boolean;
   configLocked: boolean;
   onConfigChange: (config: SimulationConfig) => void;
+  onDirtyChange: (dirty: boolean) => void;
   onError: (message: string | null) => void;
 };
 
@@ -56,51 +60,82 @@ function NumberField({
 }
 
 export function ConfigurationPanel({
+  rabbitId,
+  rabbitName,
+  configLoaded,
   config,
   running,
   policyLoaded,
   configLocked,
   onConfigChange,
+  onDirtyChange,
   onError,
 }: Props) {
-  const [draft, setDraft] = useState(config);
-  const [syncedConfig, setSyncedConfig] = useState(config);
+  const [drafts, setDrafts] = useState<Record<string, Pick<SimulationConfig, "physiology" | "brain">>>({});
+  const [syncedRabbits, setSyncedRabbits] = useState<Record<string, Pick<SimulationConfig, "physiology" | "brain">>>({});
+  const [environmentDraft, setEnvironmentDraft] = useState(config.environment);
+  const [syncedEnvironment, setSyncedEnvironment] = useState(config.environment);
   const [saving, setSaving] = useState<Section | null>(null);
 
-  // Loading or unloading a policy changes the backend config outside this panel;
-  // refresh only the sections that changed so unsaved edits elsewhere survive.
-  if (syncedConfig !== config) {
-    const changed = (section: Section) =>
-      JSON.stringify(syncedConfig[section]) !== JSON.stringify(config[section]);
-    const environmentChanged = changed("environment");
-    const physiologyChanged = changed("physiology");
-    const brainChanged = changed("brain");
-    setSyncedConfig(config);
-    setDraft((current) => ({
-      ...current,
-      environment: environmentChanged ? config.environment : current.environment,
-      physiology: physiologyChanged ? config.physiology : current.physiology,
-      brain: brainChanged ? config.brain : current.brain,
-    }));
+  const draftRabbit = drafts[rabbitId] ?? {
+    physiology: config.physiology,
+    brain: config.brain,
+  };
+  const syncedRabbit = syncedRabbits[rabbitId] ?? {
+    physiology: config.physiology,
+    brain: config.brain,
+  };
+  const draft: SimulationConfig = {
+    ...config,
+    environment: environmentDraft,
+    physiology: draftRabbit.physiology,
+    brain: draftRabbit.brain,
+  };
+
+  if (configLoaded) {
+    const changedPhysiology = JSON.stringify(syncedRabbit.physiology) !== JSON.stringify(config.physiology);
+    const changedBrain = JSON.stringify(syncedRabbit.brain) !== JSON.stringify(config.brain);
+    if (changedPhysiology || changedBrain) {
+      setSyncedRabbits((current) => ({
+        ...current,
+        [rabbitId]: { physiology: config.physiology, brain: config.brain },
+      }));
+      setDrafts((current) => ({
+        ...current,
+        [rabbitId]: {
+          physiology: changedPhysiology ? config.physiology : draftRabbit.physiology,
+          brain: changedBrain ? config.brain : draftRabbit.brain,
+        },
+      }));
+    }
+    if (JSON.stringify(syncedEnvironment) !== JSON.stringify(config.environment)) {
+      setSyncedEnvironment(config.environment);
+      setEnvironmentDraft(config.environment);
+    }
   }
+
+  const dirty = JSON.stringify(environmentDraft) !== JSON.stringify(config.environment)
+    || JSON.stringify(draftRabbit.physiology) !== JSON.stringify(config.physiology)
+    || JSON.stringify(draftRabbit.brain) !== JSON.stringify(config.brain);
+  useEffect(() => onDirtyChange(dirty), [dirty, onDirtyChange]);
 
   function changeEnvironment<K extends keyof EnvironmentConfig>(
     key: K,
     value: EnvironmentConfig[K],
   ) {
-    setDraft((current) => ({
-      ...current,
-      environment: { ...current.environment, [key]: value },
-    }));
+    setEnvironmentDraft((current) => ({ ...current, [key]: value }));
   }
 
   function changePhysiology<K extends keyof RabbitPhysiologyConfig>(
     key: K,
     value: RabbitPhysiologyConfig[K],
   ) {
-    setDraft((current) => ({
+    setDrafts((current) => ({
       ...current,
-      physiology: { ...current.physiology, [key]: value },
+      [rabbitId]: {
+        ...draftRabbit,
+        physiology: { ...draftRabbit.physiology, [key]: value },
+      },
     }));
   }
 
@@ -108,19 +143,25 @@ export function ConfigurationPanel({
     key: K,
     value: RabbitPhysiologyConfig["metabolism"][K],
   ) {
-    setDraft((current) => ({
+    setDrafts((current) => ({
       ...current,
-      physiology: {
-        ...current.physiology,
-        metabolism: { ...current.physiology.metabolism, [key]: value },
+      [rabbitId]: {
+        ...draftRabbit,
+        physiology: {
+          ...draftRabbit.physiology,
+          metabolism: { ...draftRabbit.physiology.metabolism, [key]: value },
+        },
       },
     }));
   }
 
   function changeBrain<K extends keyof BrainConfig>(key: K, value: BrainConfig[K]) {
-    setDraft((current) => ({
+    setDrafts((current) => ({
       ...current,
-      brain: { ...current.brain, [key]: value },
+      [rabbitId]: {
+        ...draftRabbit,
+        brain: { ...draftRabbit.brain, [key]: value },
+      },
     }));
   }
 
@@ -128,11 +169,13 @@ export function ConfigurationPanel({
     setSaving(section);
     onError(null);
     try {
-      const path = `/simulation/config/${section}${reset ? "/reset" : ""}`;
-      const response = await fetch(`${API_URL}${path}${unloadPolicy ? "?unload_policy=true" : ""}`, {
+      const suffix = section === "environment" ? "" : `?rabbit_id=${encodeURIComponent(rabbitId)}`;
+      const unloadQuery = unloadPolicy ? `${suffix ? "&" : "?"}unload_policy=true` : "";
+      const path = `/simulation/config/${section}${reset ? "/reset" : ""}${suffix}${unloadQuery}`;
+      const response = await fetch(`${API_URL}${path}`, {
         method: reset ? "POST" : "PATCH",
         headers: reset ? undefined : { "Content-Type": "application/json" },
-        body: reset ? undefined : JSON.stringify(draft[section]),
+        body: reset ? undefined : JSON.stringify(section === "environment" ? environmentDraft : draft[section]),
         cache: "no-store",
       });
       if (!response.ok) {
@@ -147,7 +190,20 @@ export function ConfigurationPanel({
       }
       const updated = await response.json() as SimulationConfig;
       onConfigChange(updated);
-      setDraft((current) => ({ ...current, [section]: updated[section] }));
+      if (section === "environment") {
+        setEnvironmentDraft(updated.environment);
+        setSyncedEnvironment(updated.environment);
+      } else {
+        const updatedRabbit = {
+          physiology: section === "physiology" ? updated.physiology : draftRabbit.physiology,
+          brain: section === "brain" ? updated.brain : draftRabbit.brain,
+        };
+        setDrafts((current) => ({ ...current, [rabbitId]: updatedRabbit }));
+        setSyncedRabbits((current) => ({
+          ...current,
+          [rabbitId]: { physiology: updated.physiology, brain: updated.brain },
+        }));
+      }
     } catch (reason) {
       onError(reason instanceof Error ? reason.message : "Configuration update failed.");
     } finally {
@@ -171,12 +227,22 @@ export function ConfigurationPanel({
     preset.width === draft.environment.width && preset.height === draft.environment.height
   ))?.name ?? "custom";
 
+  if (!configLoaded) {
+    return (
+      <section className="panel configuration-panel">
+        <div className="panel-header"><div><p className="section-label">CONFIGURATION</p><h2>Simulation settings</h2></div></div>
+        <p className="config-notice">Loading {rabbitName}&apos;s individual physiology and brain settings…</p>
+      </section>
+    );
+  }
+
   return (
     <section className="panel configuration-panel">
       <div className="panel-header">
-        <div><p className="section-label">CONFIGURATION</p><h2>Simulation settings</h2></div>
-        <span className="metrics-source">BACKEND VALIDATED</span>
+        <div><p className="section-label">CONFIGURATION · {rabbitName.toUpperCase()}</p><h2>Rabbit settings</h2></div>
+        <span className={`metrics-source ${dirty ? "config-unsaved" : ""}`}>{dirty ? "UNSAVED CHANGES" : "BACKEND VALIDATED"}</span>
       </div>
+      <p className="config-scope">Physiology and brain settings apply only to {rabbitName}. Environment settings are shared by all rabbits.</p>
       {configLocked && <p className="config-notice">Live training is shown. Use “Return to simulation” in the Training controls before applying configuration changes.</p>}
 
       <details className="config-section" open>
@@ -233,8 +299,8 @@ export function ConfigurationPanel({
         </div>
         {running && dimensionsChanged && <p className="config-notice">Pause the simulation before applying world dimensions.</p>}
         <div className="config-actions">
-          <button className="button button-primary" disabled={saving !== null || configLocked} onClick={() => void save("environment")}>{saving === "environment" ? "Applying…" : "Apply environment"}</button>
-          <button className="button button-outline" disabled={saving !== null || configLocked} onClick={() => void save("environment", true)}>Reset section</button>
+          <button className="button button-primary" disabled={saving !== null || configLocked || !configLoaded} onClick={() => void save("environment")}>{saving === "environment" ? "Applying…" : "Apply environment"}</button>
+          <button className="button button-outline" disabled={saving !== null || configLocked || !configLoaded} onClick={() => void save("environment", true)}>Reset section</button>
         </div>
       </details>
 
@@ -260,8 +326,8 @@ export function ConfigurationPanel({
           <NumberField label="Food consumed per eat action (units)" value={draft.physiology.food_units_per_eat} min={1} max={1000} help="Maximum food units consumed in one eat action." onChange={(value) => changePhysiology("food_units_per_eat", value)} />
         </div>
         <div className="config-actions">
-          <button className="button button-primary" disabled={saving !== null || configLocked} onClick={() => void save("physiology")}>{saving === "physiology" ? "Applying…" : "Apply physiology"}</button>
-          <button className="button button-outline" disabled={saving !== null || configLocked} onClick={() => void save("physiology", true)}>Reset section</button>
+          <button className="button button-primary" disabled={saving !== null || configLocked || !configLoaded} onClick={() => void save("physiology")}>{saving === "physiology" ? "Applying…" : "Apply physiology"}</button>
+          <button className="button button-outline" disabled={saving !== null || configLocked || !configLoaded} onClick={() => void save("physiology", true)}>Reset section</button>
         </div>
       </details>
 
@@ -297,8 +363,8 @@ export function ConfigurationPanel({
         <p>Hyperparameters alone do not guarantee food-seeking behavior. Compare newly trained policies across multiple seeds; rewards, observations, and training budget also affect the result.</p>
         {policyLoaded && <p className="config-notice">The active policy was trained with a perception radius of {config.brain.perception_radius}. A different radius changes the observation size, so applying it unloads the policy and the rabbit runs idle until you load or train a policy with the new radius.</p>}
         <div className="config-actions">
-          <button className="button button-primary" disabled={saving !== null || configLocked} onClick={() => void save("brain", false, applyUnloadsPolicy)}>{saving === "brain" ? "Applying…" : applyUnloadsPolicy ? "Apply & unload policy" : "Apply brain settings"}</button>
-          <button className="button button-outline" disabled={saving !== null || configLocked} onClick={() => void save("brain", true, resetUnloadsPolicy)}>{resetUnloadsPolicy ? "Reset & unload policy" : "Reset section"}</button>
+          <button className="button button-primary" disabled={saving !== null || configLocked || !configLoaded} onClick={() => void save("brain", false, applyUnloadsPolicy)}>{saving === "brain" ? "Applying…" : applyUnloadsPolicy ? "Apply & unload policy" : "Apply brain settings"}</button>
+          <button className="button button-outline" disabled={saving !== null || configLocked || !configLoaded} onClick={() => void save("brain", true, resetUnloadsPolicy)}>{resetUnloadsPolicy ? "Reset & unload policy" : "Reset section"}</button>
         </div>
       </details>
     </section>

@@ -18,8 +18,10 @@ from adaptive_ai.environments.rabbit_survival.config import (
     EnvironmentConfig,
     RabbitPhysiologyConfig,
 )
+from adaptive_ai.mechanics.metabolism import MetabolismConfig
 from backend.app.manager import SNAPSHOT_RATE, SimulationManager
 from backend.app.schemas import (
+    AgentSnapshot,
     BrainConfigSchema,
     BrainNeuron,
     BrainSnapshot,
@@ -29,7 +31,12 @@ from backend.app.schemas import (
     PolicyCatalog,
     PolicyNameRequest,
     PolicyRequest,
+    RabbitCreateRequest,
+    RabbitDuplicateRequest,
+    RabbitPresetRenameRequest,
+    RabbitProfile,
     RabbitPhysiologyConfigSchema,
+    RabbitRenameRequest,
     ResetRequest,
     SimulationConfig,
     SimulationSnapshot,
@@ -55,7 +62,7 @@ app.add_middleware(
     CORSMiddleware,
     allow_origins=os.getenv("DASHBOARD_ORIGINS", "http://localhost:3000,http://127.0.0.1:3000").split(","),
     allow_credentials=False,
-    allow_methods=["GET", "PATCH", "POST"],
+    allow_methods=["DELETE", "GET", "PATCH", "POST"],
     allow_headers=["Content-Type"],
 )
 
@@ -96,14 +103,144 @@ async def get_brain_neuron(
 
 
 @app.get("/simulation/config", response_model=SimulationConfig)
-async def get_config(request: Request) -> SimulationConfig:
-    return SimulationConfig.model_validate(await manager_from(request).configuration())
+async def get_config(request: Request, rabbit_id: UUID | None = None) -> SimulationConfig:
+    return SimulationConfig.model_validate(
+        await manager_from(request).configuration(rabbit_id),
+    )
+
+
+def _physiology_from_schema(schema: RabbitPhysiologyConfigSchema) -> RabbitPhysiologyConfig:
+    values = schema.model_dump()
+    values["metabolism"] = MetabolismConfig(**values["metabolism"])
+    return RabbitPhysiologyConfig(**values)
+
+
+@app.get("/simulation/rabbits", response_model=tuple[AgentSnapshot, ...])
+async def list_rabbits(request: Request) -> tuple[AgentSnapshot, ...]:
+    return await manager_from(request).rabbits()
+
+
+@app.post("/simulation/rabbits", response_model=AgentSnapshot)
+async def create_rabbit(body: RabbitCreateRequest, request: Request) -> AgentSnapshot:
+    try:
+        return await manager_from(request).create_rabbit(
+            body.display_name,
+            _physiology_from_schema(body.physiology),
+            BrainConfig(**body.brain.model_dump()),
+            model_name=body.model_name,
+            preset_id=body.preset_id,
+        )
+    except RuntimeError as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
+    except (ValueError, LookupError) as error:
+        raise HTTPException(status_code=422, detail=str(error)) from error
+
+
+@app.post("/simulation/rabbits/{rabbit_id}/duplicate", response_model=AgentSnapshot)
+async def duplicate_rabbit(
+    rabbit_id: UUID, request: Request, body: RabbitDuplicateRequest | None = None,
+) -> AgentSnapshot:
+    try:
+        return await manager_from(request).duplicate_rabbit(
+            rabbit_id, None if body is None else body.display_name,
+        )
+    except LookupError as error:
+        raise HTTPException(status_code=404, detail=str(error)) from error
+    except RuntimeError as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
+    except ValueError as error:
+        raise HTTPException(status_code=422, detail=str(error)) from error
+
+
+@app.post("/simulation/rabbits/{rabbit_id}/rename", response_model=AgentSnapshot)
+async def rename_rabbit(
+    rabbit_id: UUID, body: RabbitRenameRequest, request: Request,
+) -> AgentSnapshot:
+    try:
+        return await manager_from(request).rename_rabbit(rabbit_id, body.display_name)
+    except LookupError as error:
+        raise HTTPException(status_code=404, detail=str(error)) from error
+
+
+@app.delete("/simulation/rabbits/{rabbit_id}", response_model=SimulationSnapshot)
+async def remove_rabbit(rabbit_id: UUID, request: Request) -> SimulationSnapshot:
+    try:
+        return await manager_from(request).remove_rabbit(rabbit_id)
+    except LookupError as error:
+        raise HTTPException(status_code=404, detail=str(error)) from error
+    except RuntimeError as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
+    except ValueError as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
+
+
+@app.post("/simulation/rabbits/{rabbit_id}/save-preset", response_model=RabbitProfile)
+async def save_rabbit_preset(
+    rabbit_id: UUID, request: Request, body: RabbitRenameRequest | None = None,
+) -> RabbitProfile:
+    try:
+        return await manager_from(request).save_rabbit_preset(
+            rabbit_id, None if body is None else body.display_name,
+        )
+    except LookupError as error:
+        raise HTTPException(status_code=404, detail=str(error)) from error
+    except RuntimeError as error:
+        raise HTTPException(status_code=503, detail=str(error)) from error
+
+
+@app.get("/simulation/rabbit-presets", response_model=tuple[RabbitProfile, ...])
+async def list_rabbit_presets(request: Request) -> tuple[RabbitProfile, ...]:
+    try:
+        return await manager_from(request).list_rabbit_presets()
+    except RuntimeError as error:
+        raise HTTPException(status_code=503, detail=str(error)) from error
+
+
+@app.post("/simulation/rabbit-presets/{preset_id}/load", response_model=AgentSnapshot)
+async def load_rabbit_preset(preset_id: UUID, request: Request) -> AgentSnapshot:
+    try:
+        return await manager_from(request).load_rabbit_preset(preset_id)
+    except LookupError as error:
+        raise HTTPException(status_code=404, detail=str(error)) from error
+    except RuntimeError as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
+    except ValueError as error:
+        raise HTTPException(status_code=503, detail=str(error)) from error
+
+
+@app.post("/simulation/rabbit-presets/{preset_id}/rename", response_model=RabbitProfile)
+async def rename_rabbit_preset(
+    preset_id: UUID, body: RabbitPresetRenameRequest, request: Request,
+) -> RabbitProfile:
+    try:
+        return await manager_from(request).rename_rabbit_preset(
+            preset_id, body.display_name,
+        )
+    except LookupError as error:
+        raise HTTPException(status_code=404, detail=str(error)) from error
+    except RuntimeError as error:
+        raise HTTPException(status_code=503, detail=str(error)) from error
+
+
+@app.delete("/simulation/rabbit-presets/{preset_id}")
+async def delete_rabbit_preset(preset_id: UUID, request: Request) -> dict[str, bool]:
+    try:
+        await manager_from(request).delete_rabbit_preset(preset_id)
+    except LookupError as error:
+        raise HTTPException(status_code=404, detail=str(error)) from error
+    except RuntimeError as error:
+        raise HTTPException(status_code=503, detail=str(error)) from error
+    return {"deleted": True}
 
 
 @app.patch("/simulation/config/metabolism", response_model=MetabolismConfigSchema)
-async def update_metabolism(body: MetabolismConfigSchema, request: Request) -> MetabolismConfigSchema:
+async def update_metabolism(
+    body: MetabolismConfigSchema, request: Request, rabbit_id: UUID | None = None,
+) -> MetabolismConfigSchema:
     try:
-        updated = await manager_from(request).update_metabolism(body.model_dump(exclude_unset=True))
+        updated = await manager_from(request).update_metabolism(
+            body.model_dump(exclude_unset=True), rabbit_id,
+        )
     except RuntimeError as error:
         raise HTTPException(status_code=409, detail=str(error)) from error
     except ValueError as error:
@@ -137,11 +274,11 @@ async def reset_environment(request: Request) -> SimulationConfig:
 
 @app.patch("/simulation/config/physiology", response_model=SimulationConfig)
 async def update_physiology(
-    body: RabbitPhysiologyConfigSchema, request: Request,
+    body: RabbitPhysiologyConfigSchema, request: Request, rabbit_id: UUID | None = None,
 ) -> SimulationConfig:
     try:
         updated = await manager_from(request).update_physiology(
-            body.model_dump(exclude_unset=True),
+            body.model_dump(exclude_unset=True), rabbit_id,
         )
     except RuntimeError as error:
         raise HTTPException(status_code=409, detail=str(error)) from error
@@ -151,9 +288,11 @@ async def update_physiology(
 
 
 @app.post("/simulation/config/physiology/reset", response_model=SimulationConfig)
-async def reset_physiology(request: Request) -> SimulationConfig:
+async def reset_physiology(request: Request, rabbit_id: UUID | None = None) -> SimulationConfig:
     try:
-        updated = await manager_from(request).update_physiology(asdict(RabbitPhysiologyConfig()))
+        updated = await manager_from(request).update_physiology(
+            asdict(RabbitPhysiologyConfig()), rabbit_id,
+        )
     except RuntimeError as error:
         raise HTTPException(status_code=409, detail=str(error)) from error
     return SimulationConfig.model_validate(updated)
@@ -162,10 +301,12 @@ async def reset_physiology(request: Request) -> SimulationConfig:
 @app.patch("/simulation/config/brain", response_model=SimulationConfig)
 async def update_brain(
     body: BrainConfigSchema, request: Request, unload_policy: bool = False,
+    rabbit_id: UUID | None = None,
 ) -> SimulationConfig:
     try:
         updated = await manager_from(request).update_brain(
             body.model_dump(exclude_unset=True), unload_policy=unload_policy,
+            rabbit_id=rabbit_id,
         )
     except RuntimeError as error:
         raise HTTPException(status_code=409, detail=str(error)) from error
@@ -175,10 +316,13 @@ async def update_brain(
 
 
 @app.post("/simulation/config/brain/reset", response_model=SimulationConfig)
-async def reset_brain(request: Request, unload_policy: bool = False) -> SimulationConfig:
+async def reset_brain(
+    request: Request, unload_policy: bool = False, rabbit_id: UUID | None = None,
+) -> SimulationConfig:
     try:
         updated = await manager_from(request).update_brain(
             asdict(BrainConfig()), unload_policy=unload_policy,
+            rabbit_id=rabbit_id,
         )
     except RuntimeError as error:
         raise HTTPException(status_code=409, detail=str(error)) from error
@@ -186,9 +330,11 @@ async def reset_brain(request: Request, unload_policy: bool = False) -> Simulati
 
 
 @app.post("/simulation/config/metabolism/reset", response_model=MetabolismConfigSchema)
-async def reset_metabolism(request: Request) -> MetabolismConfigSchema:
+async def reset_metabolism(
+    request: Request, rabbit_id: UUID | None = None,
+) -> MetabolismConfigSchema:
     try:
-        defaults = await manager_from(request).update_metabolism(None)
+        defaults = await manager_from(request).update_metabolism(None, rabbit_id)
     except RuntimeError as error:
         raise HTTPException(status_code=409, detail=str(error)) from error
     return MetabolismConfigSchema.model_validate(defaults, from_attributes=True)
@@ -221,7 +367,7 @@ async def reset_simulation(body: ResetRequest, request: Request) -> SimulationSn
 @app.post("/simulation/step", response_model=OperationResult)
 async def step_simulation(body: StepRequest, request: Request) -> OperationResult:
     try:
-        return await manager_from(request).step(body.action)
+        return await manager_from(request).step(body.action, body.agent_id)
     except RuntimeError as error:
         raise HTTPException(status_code=409, detail=str(error)) from error
 
@@ -360,7 +506,9 @@ async def set_policy_name(body: PolicyNameRequest) -> PolicyCatalog:
 
 
 @app.post("/simulation/policy", response_model=SimulationSnapshot)
-async def load_policy(body: PolicyRequest, request: Request) -> SimulationSnapshot:
+async def load_policy(
+    body: PolicyRequest, request: Request, rabbit_id: UUID | None = None,
+) -> SimulationSnapshot:
     models_directory = os.getenv("ADAPTIVE_AI_MODELS_DIR")
     if not models_directory:
         raise HTTPException(status_code=503, detail="Set ADAPTIVE_AI_MODELS_DIR to enable trusted local policies")
@@ -369,7 +517,9 @@ async def load_policy(body: PolicyRequest, request: Request) -> SimulationSnapsh
     if model_path is None:
         raise HTTPException(status_code=404, detail="Policy and its config.json must be in ADAPTIVE_AI_MODELS_DIR")
     try:
-        return await manager_from(request).load_policy(model_path, body.model_name)
+        return await manager_from(request).load_policy(
+            model_path, body.model_name, rabbit_id,
+        )
     except RuntimeError as error:
         raise HTTPException(status_code=409, detail=str(error)) from error
     except ImportError as error:
@@ -379,9 +529,11 @@ async def load_policy(body: PolicyRequest, request: Request) -> SimulationSnapsh
 
 
 @app.post("/simulation/policy/unload", response_model=SimulationSnapshot)
-async def unload_policy(request: Request) -> SimulationSnapshot:
+async def unload_policy(
+    request: Request, rabbit_id: UUID | None = None,
+) -> SimulationSnapshot:
     try:
-        return await manager_from(request).unload_policy()
+        return await manager_from(request).unload_policy(rabbit_id)
     except RuntimeError as error:
         raise HTTPException(status_code=409, detail=str(error)) from error
 
@@ -424,7 +576,7 @@ async def start_live_training(body: TrainingRequest, request: Request) -> Simula
         return await manager_from(request).start_live_training(
             body.total_steps, body.seed, root,
             total_episodes=body.total_episodes, max_episode_steps=body.max_episode_steps,
-            display_name=body.display_name,
+            display_name=body.display_name, rabbit_id=body.rabbit_id,
         )
     except RuntimeError as error:
         raise HTTPException(status_code=409, detail=str(error)) from error
