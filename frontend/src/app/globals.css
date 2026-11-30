@@ -26,6 +26,7 @@ button { cursor: pointer; }
 button:disabled, select:disabled { cursor: not-allowed; opacity: .48; }
 
 .dashboard-shell { width: min(1440px, 100%); margin: 0 auto; padding: 0 42px 28px; }
+.simulation-dashboard { width: min(1680px, 100%); }
 .topbar { min-height: 66px; display: flex; align-items: center; justify-content: space-between; gap: 20px; border-bottom: 1px solid var(--line); }
 .brand { display: flex; align-items: center; gap: 9px; color: var(--ink); text-decoration: none; font-weight: 700; font-size: 15px; letter-spacing: -.5px; }
 .brand-mark { width: 25px; height: 25px; display: grid; place-items: center; color: #fff; background: #52705a; border-radius: 7px; font-size: 15px; }
@@ -49,8 +50,12 @@ h1 { margin-bottom: 7px; font-size: 26px; font-weight: 600; letter-spacing: -.8p
 .episode-badge b { color: #384b3d; font-size: 13px; }
 .episode-badge i { height: 15px; border-left: 1px solid #dfe5df; }
 
-.workspace { display: grid; grid-template-columns: minmax(0, 1fr) 340px; gap: 16px; }
+.workspace { display: grid; grid-template-columns: 280px minmax(0, 1fr) 300px; gap: 16px; }
 .panel { background: var(--panel); border: 1px solid var(--line); border-radius: 9px; box-shadow: 0 2px 9px #283b2d05; }
+.environment-panel { position: sticky; top: 16px; display: flex; flex-direction: column; align-self: start; min-width: 0; max-height: calc(100vh - 32px); overflow: hidden; padding: 20px 16px 16px; }
+.environment-panel .panel-header { flex-shrink: 0; align-items: start; flex-wrap: wrap; gap: 8px; }
+.environment-content { min-height: 0; overflow-y: auto; }
+.environment-panel .config-fields { grid-template-columns: 1fr; }
 .world-panel { min-width: 0; padding: 20px 21px 14px; }
 .panel-header { display: flex; align-items: center; justify-content: space-between; gap: 15px; }
 .panel-header .section-label { margin-bottom: 5px; }
@@ -224,9 +229,14 @@ h2 { margin: 0; font-size: 15px; font-weight: 600; letter-spacing: -.2px; }
 .footer > span:first-child { letter-spacing: .8px; }
 .footer > span:last-child { display: flex; align-items: center; gap: 9px; }
 
+@media (max-width: 1150px) {
+  .workspace { grid-template-columns: 260px minmax(0, 1fr); }
+  .inspector-panel { grid-column: 1 / -1; min-height: 0; }
+}
+
 @media (max-width: 960px) {
   .dashboard-shell { padding-right: 22px; padding-left: 22px; }
-  .workspace { grid-template-columns: minmax(0, 1fr) 290px; }
+  .workspace { grid-template-columns: 240px minmax(0, 1fr); }
   .metrics-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .config-fields { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
@@ -242,8 +252,9 @@ h2 { margin: 0; font-size: 15px; font-weight: 600; letter-spacing: -.2px; }
   h1 { font-size: 22px; }
   .episode-badge { gap: 6px; font-size: 8px; }
   .workspace { grid-template-columns: 1fr; }
+  .environment-panel { position: static; max-height: min(55vh, 480px); }
   .world-panel, .metrics-panel { padding-right: 13px; padding-left: 13px; }
-  .inspector-panel { min-height: 280px; }
+  .inspector-panel { grid-column: auto; min-height: 280px; }
   .world-legend { flex-wrap: wrap; gap: 11px 15px; padding: 7px 0; }
   .metrics-grid { grid-template-columns: 1fr; }
   .configuration-panel { padding-right: 13px; padding-left: 13px; }

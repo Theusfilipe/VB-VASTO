@@ -9,20 +9,29 @@ import type {
   SimulationConfig,
 } from "@/lib/types";
 
-type Props = {
-  rabbitId: string;
-  rabbitName: string;
+export type ConfigurationSection = "environment" | "physiology" | "brain";
+
+type SharedProps = {
   configLoaded: boolean;
   config: SimulationConfig;
-  running: boolean;
-  policyLoaded: boolean;
   configLocked: boolean;
+  saving: ConfigurationSection | null;
+  onSavingChange: (section: ConfigurationSection | null) => void;
   onConfigChange: (config: SimulationConfig) => void;
   onDirtyChange: (dirty: boolean) => void;
   onError: (message: string | null) => void;
 };
 
-type Section = "environment" | "physiology" | "brain";
+type EnvironmentProps = SharedProps & {
+  rabbitId: string;
+  running: boolean;
+};
+
+type Props = SharedProps & {
+  rabbitId: string;
+  rabbitName: string;
+  policyLoaded: boolean;
+};
 
 const DEFAULT_PERCEPTION_RADIUS = 1;
 
@@ -59,23 +68,175 @@ function NumberField({
   );
 }
 
+async function requestConfiguration<Section extends ConfigurationSection>(
+  section: Section,
+  rabbitId: string,
+  value: SimulationConfig[Section],
+  reset: boolean,
+  unloadPolicy = false,
+): Promise<SimulationConfig> {
+  const suffix = section === "environment" ? "" : `?rabbit_id=${encodeURIComponent(rabbitId)}`;
+  const unloadQuery = unloadPolicy ? `${suffix ? "&" : "?"}unload_policy=true` : "";
+  const path = `/simulation/config/${section}${reset ? "/reset" : ""}${suffix}${unloadQuery}`;
+  const response = await fetch(`${API_URL}${path}`, {
+    method: reset ? "POST" : "PATCH",
+    headers: reset ? undefined : { "Content-Type": "application/json" },
+    body: reset ? undefined : JSON.stringify(value),
+    cache: "no-store",
+  });
+  if (!response.ok) {
+    const detail = await response.json().catch(() => null);
+    const errors: unknown = detail?.detail;
+    const message = typeof errors === "string" ? errors
+      : Array.isArray(errors) ? errors.map((error: unknown) =>
+        typeof error === "object" && error !== null && "msg" in error
+          && typeof error.msg === "string" ? error.msg : "Invalid configuration value",
+      ).join("; ") : `Configuration update failed (${response.status})`;
+    throw new Error(message);
+  }
+  return response.json() as Promise<SimulationConfig>;
+}
+
+export function EnvironmentSettings({
+  rabbitId,
+  configLoaded,
+  config,
+  running,
+  configLocked,
+  saving,
+  onSavingChange,
+  onConfigChange,
+  onDirtyChange,
+  onError,
+}: EnvironmentProps) {
+  const [draft, setDraft] = useState(config.environment);
+  const [synced, setSynced] = useState(config.environment);
+
+  if (configLoaded && JSON.stringify(synced) !== JSON.stringify(config.environment)) {
+    setSynced(config.environment);
+    setDraft(config.environment);
+  }
+
+  const dirty = JSON.stringify(draft) !== JSON.stringify(config.environment);
+  useEffect(() => onDirtyChange(dirty), [dirty, onDirtyChange]);
+
+  function changeEnvironment<K extends keyof EnvironmentConfig>(key: K, value: EnvironmentConfig[K]) {
+    setDraft((current) => ({ ...current, [key]: value }));
+  }
+
+  async function save(reset = false) {
+    onSavingChange("environment");
+    onError(null);
+    try {
+      const updated = await requestConfiguration("environment", rabbitId, draft, reset);
+      // Environment responses contain the primary rabbit, which may not be selected.
+      onConfigChange({ ...config, environment: updated.environment });
+      setDraft(updated.environment);
+      setSynced(updated.environment);
+    } catch (reason) {
+      onError(reason instanceof Error ? reason.message : "Configuration update failed.");
+    } finally {
+      onSavingChange(null);
+    }
+  }
+
+  const dimensionsChanged = draft.width !== config.environment.width
+    || draft.height !== config.environment.height;
+  const effectiveFoodLimit = draft.max_food
+    ?? Math.ceil(draft.width * draft.height * draft.initial_food_density);
+  const dimensionPreset = [
+    { name: "small", width: 5, height: 5 },
+    { name: "medium", width: 10, height: 10 },
+    { name: "large", width: 20, height: 20 },
+  ].find((preset) => (
+    preset.width === draft.width && preset.height === draft.height
+  ))?.name ?? "custom";
+
+  if (!configLoaded) {
+    return <p className="config-scope">Loading environment settings…</p>;
+  }
+
+  return (
+    <>
+      <p className="config-scope">Environment settings are shared by all rabbits.</p>
+      {configLocked && <p className="config-notice">Live training is shown. Use “Return to simulation” in the Training controls before applying configuration changes.</p>}
+      <details className="config-section" open>
+        <summary>World &amp; food</summary>
+        <p>Changing initial food density adjusts food in the current world immediately, up to the food cap, without resetting the rabbit. Spawn behavior changes take effect on the next simulation step. Resizing requires a pause and starts a fresh world; the loaded policy is preserved.</p>
+        <div className="config-fields">
+          <label className="config-field">
+            <span>World size preset</span>
+            <select
+              value={dimensionPreset}
+              onChange={(event) => {
+                const preset = event.target.value === "small" ? [5, 5]
+                  : event.target.value === "medium" ? [10, 10]
+                    : event.target.value === "large" ? [20, 20] : null;
+                if (preset) {
+                  changeEnvironment("width", preset[0]);
+                  changeEnvironment("height", preset[1]);
+                }
+              }}
+            >
+              <option value="custom">Custom dimensions</option>
+              <option value="small">Small · 5 × 5</option>
+              <option value="medium">Medium · 10 × 10</option>
+              <option value="large">Large · 20 × 20</option>
+            </select>
+            <small>Presets only set dimensions; choose custom to edit them independently.</small>
+          </label>
+          <NumberField label="World width (cells)" value={draft.width} min={1} max={250} help="Horizontal cells; coordinates remain integer grid positions." onChange={(value) => changeEnvironment("width", value)} />
+          <NumberField label="World height (cells)" value={draft.height} min={1} max={250} help="Vertical cells; visualization preserves square cells." onChange={(value) => changeEnvironment("height", value)} />
+          <NumberField label="Initial food density (%)" value={Number((draft.initial_food_density * 100).toFixed(6))} min={0} max={100} help="Percentage of cells populated on creation; applying a change also adjusts the current food population. Enter 40 for 40%." onChange={(value) => changeEnvironment("initial_food_density", value / 100)} />
+          <NumberField label="Spawn rate (events/step)" value={draft.food_spawn_rate} min={0} max={1} step={0.01} help="Chance of one spawn event per simulation step." onChange={(value) => changeEnvironment("food_spawn_rate", value)} />
+          <NumberField label="Minimum food per event" value={draft.min_food_per_spawn} min={1} max={1000} help="Random uniform quantity per event." onChange={(value) => changeEnvironment("min_food_per_spawn", value)} />
+          <NumberField label="Maximum food per event" value={draft.max_food_per_spawn} min={1} max={1000} help="Random uniform quantity per event." onChange={(value) => changeEnvironment("max_food_per_spawn", value)} />
+          <label className="config-field">
+            <span>Maximum food in world (units)</span>
+            <input
+              type="number"
+              min={0}
+              max={1_000_000}
+              value={draft.max_food ?? ""}
+              placeholder={`Default: ${effectiveFoodLimit}`}
+              onChange={(event) => changeEnvironment(
+                "max_food",
+                event.target.value === "" ? null : Number(event.target.value),
+              )}
+            />
+            <small>Blank keeps the initial population as the cap ({effectiveFoodLimit} now); food occupies at most one unit per cell.</small>
+          </label>
+          <div className="config-field">
+            <span>Food placement</span>
+            <b>Uniform random empty cells</b>
+            <small>Uniform random is the placement strategy currently supported by the simulation.</small>
+          </div>
+        </div>
+        {running && dimensionsChanged && <p className="config-notice">Pause the simulation before applying world dimensions.</p>}
+        <div className="config-actions">
+          <button className="button button-primary" disabled={saving !== null || configLocked || !configLoaded} onClick={() => void save()}>{saving === "environment" ? "Applying…" : "Apply environment"}</button>
+          <button className="button button-outline" disabled={saving !== null || configLocked || !configLoaded} onClick={() => void save(true)}>Reset section</button>
+        </div>
+      </details>
+    </>
+  );
+}
+
 export function ConfigurationPanel({
   rabbitId,
   rabbitName,
   configLoaded,
   config,
-  running,
   policyLoaded,
   configLocked,
+  saving,
+  onSavingChange,
   onConfigChange,
   onDirtyChange,
   onError,
 }: Props) {
   const [drafts, setDrafts] = useState<Record<string, Pick<SimulationConfig, "physiology" | "brain">>>({});
   const [syncedRabbits, setSyncedRabbits] = useState<Record<string, Pick<SimulationConfig, "physiology" | "brain">>>({});
-  const [environmentDraft, setEnvironmentDraft] = useState(config.environment);
-  const [syncedEnvironment, setSyncedEnvironment] = useState(config.environment);
-  const [saving, setSaving] = useState<Section | null>(null);
 
   const draftRabbit = drafts[rabbitId] ?? {
     physiology: config.physiology,
@@ -85,12 +246,7 @@ export function ConfigurationPanel({
     physiology: config.physiology,
     brain: config.brain,
   };
-  const draft: SimulationConfig = {
-    ...config,
-    environment: environmentDraft,
-    physiology: draftRabbit.physiology,
-    brain: draftRabbit.brain,
-  };
+  const draft = draftRabbit;
 
   if (configLoaded) {
     const changedPhysiology = JSON.stringify(syncedRabbit.physiology) !== JSON.stringify(config.physiology);
@@ -108,23 +264,11 @@ export function ConfigurationPanel({
         },
       }));
     }
-    if (JSON.stringify(syncedEnvironment) !== JSON.stringify(config.environment)) {
-      setSyncedEnvironment(config.environment);
-      setEnvironmentDraft(config.environment);
-    }
   }
 
-  const dirty = JSON.stringify(environmentDraft) !== JSON.stringify(config.environment)
-    || JSON.stringify(draftRabbit.physiology) !== JSON.stringify(config.physiology)
+  const dirty = JSON.stringify(draftRabbit.physiology) !== JSON.stringify(config.physiology)
     || JSON.stringify(draftRabbit.brain) !== JSON.stringify(config.brain);
   useEffect(() => onDirtyChange(dirty), [dirty, onDirtyChange]);
-
-  function changeEnvironment<K extends keyof EnvironmentConfig>(
-    key: K,
-    value: EnvironmentConfig[K],
-  ) {
-    setEnvironmentDraft((current) => ({ ...current, [key]: value }));
-  }
 
   function changePhysiology<K extends keyof RabbitPhysiologyConfig>(
     key: K,
@@ -165,72 +309,36 @@ export function ConfigurationPanel({
     }));
   }
 
-  async function save(section: Section, reset = false, unloadPolicy = false) {
-    setSaving(section);
+  async function save(section: "physiology" | "brain", reset = false, unloadPolicy = false) {
+    onSavingChange(section);
     onError(null);
     try {
-      const suffix = section === "environment" ? "" : `?rabbit_id=${encodeURIComponent(rabbitId)}`;
-      const unloadQuery = unloadPolicy ? `${suffix ? "&" : "?"}unload_policy=true` : "";
-      const path = `/simulation/config/${section}${reset ? "/reset" : ""}${suffix}${unloadQuery}`;
-      const response = await fetch(`${API_URL}${path}`, {
-        method: reset ? "POST" : "PATCH",
-        headers: reset ? undefined : { "Content-Type": "application/json" },
-        body: reset ? undefined : JSON.stringify(section === "environment" ? environmentDraft : draft[section]),
-        cache: "no-store",
-      });
-      if (!response.ok) {
-        const detail = await response.json().catch(() => null);
-        const errors: unknown = detail?.detail;
-        const message = typeof errors === "string" ? errors
-          : Array.isArray(errors) ? errors.map((error: unknown) =>
-            typeof error === "object" && error !== null && "msg" in error
-              && typeof error.msg === "string" ? error.msg : "Invalid configuration value",
-          ).join("; ") : `Configuration update failed (${response.status})`;
-        throw new Error(message);
-      }
-      const updated = await response.json() as SimulationConfig;
+      const updated = await requestConfiguration(section, rabbitId, draft[section], reset, unloadPolicy);
       onConfigChange(updated);
-      if (section === "environment") {
-        setEnvironmentDraft(updated.environment);
-        setSyncedEnvironment(updated.environment);
-      } else {
-        const updatedRabbit = {
-          physiology: section === "physiology" ? updated.physiology : draftRabbit.physiology,
-          brain: section === "brain" ? updated.brain : draftRabbit.brain,
-        };
-        setDrafts((current) => ({ ...current, [rabbitId]: updatedRabbit }));
-        setSyncedRabbits((current) => ({
-          ...current,
-          [rabbitId]: { physiology: updated.physiology, brain: updated.brain },
-        }));
-      }
+      const updatedRabbit = {
+        physiology: section === "physiology" ? updated.physiology : draftRabbit.physiology,
+        brain: section === "brain" ? updated.brain : draftRabbit.brain,
+      };
+      setDrafts((current) => ({ ...current, [rabbitId]: updatedRabbit }));
+      setSyncedRabbits((current) => ({
+        ...current,
+        [rabbitId]: { physiology: updated.physiology, brain: updated.brain },
+      }));
     } catch (reason) {
       onError(reason instanceof Error ? reason.message : "Configuration update failed.");
     } finally {
-      setSaving(null);
+      onSavingChange(null);
     }
   }
 
-  const dimensionsChanged = draft.environment.width !== config.environment.width
-    || draft.environment.height !== config.environment.height;
   const radiusChanged = draft.brain.perception_radius !== config.brain.perception_radius;
   const applyUnloadsPolicy = policyLoaded && radiusChanged;
   const resetUnloadsPolicy = policyLoaded
     && config.brain.perception_radius !== DEFAULT_PERCEPTION_RADIUS;
-  const effectiveFoodLimit = draft.environment.max_food
-    ?? Math.ceil(draft.environment.width * draft.environment.height * draft.environment.initial_food_density);
-  const dimensionPreset = [
-    { name: "small", width: 5, height: 5 },
-    { name: "medium", width: 10, height: 10 },
-    { name: "large", width: 20, height: 20 },
-  ].find((preset) => (
-    preset.width === draft.environment.width && preset.height === draft.environment.height
-  ))?.name ?? "custom";
-
   if (!configLoaded) {
     return (
       <section className="panel configuration-panel">
-        <div className="panel-header"><div><p className="section-label">CONFIGURATION</p><h2>Simulation settings</h2></div></div>
+        <div className="panel-header"><div><p className="section-label">CONFIGURATION</p><h2>Rabbit settings</h2></div></div>
         <p className="config-notice">Loading {rabbitName}&apos;s individual physiology and brain settings…</p>
       </section>
     );
@@ -242,67 +350,8 @@ export function ConfigurationPanel({
         <div><p className="section-label">CONFIGURATION · {rabbitName.toUpperCase()}</p><h2>Rabbit settings</h2></div>
         <span className={`metrics-source ${dirty ? "config-unsaved" : ""}`}>{dirty ? "UNSAVED CHANGES" : "BACKEND VALIDATED"}</span>
       </div>
-      <p className="config-scope">Physiology and brain settings apply only to {rabbitName}. Environment settings are shared by all rabbits.</p>
+      <p className="config-scope">Physiology and brain settings apply only to {rabbitName}.</p>
       {configLocked && <p className="config-notice">Live training is shown. Use “Return to simulation” in the Training controls before applying configuration changes.</p>}
-
-      <details className="config-section" open>
-        <summary>Environment</summary>
-        <p>Changing initial food density adjusts food in the current world immediately, up to the food cap, without resetting the rabbit. Spawn behavior changes take effect on the next simulation step. Resizing requires a pause and starts a fresh world; the loaded policy is preserved.</p>
-        <div className="config-fields">
-          <label className="config-field">
-            <span>World size preset</span>
-            <select
-              value={dimensionPreset}
-              onChange={(event) => {
-                const preset = event.target.value === "small" ? [5, 5]
-                  : event.target.value === "medium" ? [10, 10]
-                    : event.target.value === "large" ? [20, 20] : null;
-                if (preset) {
-                  changeEnvironment("width", preset[0]);
-                  changeEnvironment("height", preset[1]);
-                }
-              }}
-            >
-              <option value="custom">Custom dimensions</option>
-              <option value="small">Small · 5 × 5</option>
-              <option value="medium">Medium · 10 × 10</option>
-              <option value="large">Large · 20 × 20</option>
-            </select>
-            <small>Presets only set dimensions; choose custom to edit them independently.</small>
-          </label>
-          <NumberField label="World width (cells)" value={draft.environment.width} min={1} max={250} help="Horizontal cells; coordinates remain integer grid positions." onChange={(value) => changeEnvironment("width", value)} />
-          <NumberField label="World height (cells)" value={draft.environment.height} min={1} max={250} help="Vertical cells; visualization preserves square cells." onChange={(value) => changeEnvironment("height", value)} />
-          <NumberField label="Initial food density (%)" value={Number((draft.environment.initial_food_density * 100).toFixed(6))} min={0} max={100} help="Percentage of cells populated on creation; applying a change also adjusts the current food population. Enter 40 for 40%." onChange={(value) => changeEnvironment("initial_food_density", value / 100)} />
-          <NumberField label="Spawn rate (events/step)" value={draft.environment.food_spawn_rate} min={0} max={1} step={0.01} help="Chance of one spawn event per simulation step." onChange={(value) => changeEnvironment("food_spawn_rate", value)} />
-          <NumberField label="Minimum food per event" value={draft.environment.min_food_per_spawn} min={1} max={1000} help="Random uniform quantity per event." onChange={(value) => changeEnvironment("min_food_per_spawn", value)} />
-          <NumberField label="Maximum food per event" value={draft.environment.max_food_per_spawn} min={1} max={1000} help="Random uniform quantity per event." onChange={(value) => changeEnvironment("max_food_per_spawn", value)} />
-          <label className="config-field">
-            <span>Maximum food in world (units)</span>
-            <input
-              type="number"
-              min={0}
-              max={1_000_000}
-              value={draft.environment.max_food ?? ""}
-              placeholder={`Default: ${effectiveFoodLimit}`}
-              onChange={(event) => changeEnvironment(
-                "max_food",
-                event.target.value === "" ? null : Number(event.target.value),
-              )}
-            />
-            <small>Blank keeps the initial population as the cap ({effectiveFoodLimit} now); food occupies at most one unit per cell.</small>
-          </label>
-          <div className="config-field">
-            <span>Food placement</span>
-            <b>Uniform random empty cells</b>
-            <small>Uniform random is the placement strategy currently supported by the simulation.</small>
-          </div>
-        </div>
-        {running && dimensionsChanged && <p className="config-notice">Pause the simulation before applying world dimensions.</p>}
-        <div className="config-actions">
-          <button className="button button-primary" disabled={saving !== null || configLocked || !configLoaded} onClick={() => void save("environment")}>{saving === "environment" ? "Applying…" : "Apply environment"}</button>
-          <button className="button button-outline" disabled={saving !== null || configLocked || !configLoaded} onClick={() => void save("environment", true)}>Reset section</button>
-        </div>
-      </details>
 
       <details className="config-section">
         <summary>Rabbit physiology</summary>

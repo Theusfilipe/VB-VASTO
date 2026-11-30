@@ -96,7 +96,7 @@ export function RabbitManagementPanel({
           <label className="config-field">
             <span>Selected rabbit name</span>
             <input maxLength={80} value={activeName} onChange={(event) => setRabbitNames((current) => ({ ...current, [selected.identifier]: event.target.value }))} />
-            <small>{hasUnsavedConfig ? "Physiology or brain changes are not applied yet." : selected.policy_loaded ? `Assigned brain: ${selected.policy_name}` : selected.policy_error ?? (selected.policy_name ? `Assigned checkpoint is unavailable: ${selected.policy_name}` : "No trained brain assigned; the rabbit idles unless manually controlled.")}</small>
+            <small>{hasUnsavedConfig ? "Configuration changes are not applied yet." : selected.policy_loaded ? `Assigned brain: ${selected.policy_name}` : selected.policy_error ?? (selected.policy_name ? `Assigned checkpoint is unavailable: ${selected.policy_name}` : "No trained brain assigned; the rabbit idles unless manually controlled.")}</small>
           </label>
           <div className="rabbit-management-actions">
             <button type="button" className="button button-outline" disabled={pending || !activeName.trim() || activeName.trim() === selected.display_name} onClick={() => void run(async () => {
@@ -108,7 +108,7 @@ export function RabbitManagementPanel({
               const duplicate = await request<AgentSnapshot>(`/simulation/rabbits/${selected.identifier}/duplicate`, "POST", { display_name: activeName.trim() ? `${activeName.trim()} copy` : undefined });
               await refreshSnapshot(duplicate.identifier);
             })}>Duplicate</button>
-            <button type="button" className="button button-outline" disabled={pending || hasUnsavedConfig} title={hasUnsavedConfig ? "Apply the selected rabbit's changes before saving a preset." : undefined} onClick={() => void run(async () => {
+            <button type="button" className="button button-outline" disabled={pending || hasUnsavedConfig} title={hasUnsavedConfig ? "Apply configuration changes before saving a preset." : undefined} onClick={() => void run(async () => {
               await request<RabbitProfile>(`/simulation/rabbits/${selected.identifier}/save-preset`, "POST");
               await refreshPresets();
             })}>Save as preset</button>
@@ -159,7 +159,7 @@ export function RabbitManagementPanel({
           });
           await refreshSnapshot(rabbit.identifier);
         })}>Add rabbit</button>
-        {hasUnsavedConfig && <span role="status">Apply rabbit settings before saving a preset.</span>}
+        {hasUnsavedConfig && <span role="status">Apply configuration changes before saving a preset.</span>}
       </div>
     </section>
   );

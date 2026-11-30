@@ -145,7 +145,7 @@ use their defaults. For example:
 }
 ```
 
-Under **Simulation settings → Brain & training**, apply PPO hyperparameters
+Under **Rabbit settings → Brain & training**, apply PPO hyperparameters
 before starting a new training session. These values are saved in the run's
 `config.json` and used to construct PPO. Existing checkpoints are not modified;
 CLI resume retains the checkpoint's optimizer and hyperparameters.
@@ -340,13 +340,14 @@ PowerShell from the repository root: `$env:ADAPTIVE_AI_MODELS_DIR = ".\runs"`.
   would choose for the displayed state; manual steps still use the chosen manual
   action. It refreshes while the window is open and can skip steps at high
   speeds. Inspection is not yet available in the live-training view.
-- **Environment settings:** **Initial food density (%)** uses percentages
-  (enter `40` for 40%). Changing it adjusts food in the current world immediately,
-  adding or removing plants to reach the new density, subject to the maximum food
-  cap. The rabbit, episode, and loaded policy are preserved. The API and saved
-  configuration still use fractions (`0.4` for 40%). Changing other settings does
-  not refill eaten food; normal regeneration still follows the configured spawn
-  rate.
+- **Environment settings:** Use the panel beside the world view (above it on
+  narrow screens) to change the shared world settings. **Initial food density
+  (%)** uses percentages (enter `40` for 40%). Changing it adjusts food in the
+  current world immediately, adding or removing plants to reach the new density,
+  subject to the maximum food cap. The rabbit, episode, and loaded policy are
+  preserved. The API and saved configuration still use fractions (`0.4` for
+  40%). Changing other settings does not refill eaten food; normal regeneration
+  still follows the configured spawn rate.
 - **Training:** While the simulation is paused, choose a budget in **Steps** or
   **Episodes** and click **Start live training**. An optional **Session name**
   labels the run and its saved checkpoints; individual checkpoint names can

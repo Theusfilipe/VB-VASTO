@@ -2,7 +2,8 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { WorldCanvas } from "@/components/WorldCanvas";
-import { ConfigurationPanel } from "@/components/ConfigurationPanel";
+import { ConfigurationPanel, EnvironmentSettings } from "@/components/ConfigurationPanel";
+import type { ConfigurationSection } from "@/components/ConfigurationPanel";
 import { TrainingMetrics } from "@/components/TrainingMetrics";
 import { RabbitManagementPanel } from "@/components/RabbitManagementPanel";
 import { TopNavigation } from "@/components/TopNavigation";
@@ -63,7 +64,9 @@ export function Dashboard() {
   const [rabbitConfigs, setRabbitConfigs] = useState<Record<string, SimulationConfig>>({});
   const [lastConfig, setLastConfig] = useState<SimulationConfig | null>(null);
   const [configRabbitId, setConfigRabbitId] = useState<string | null>(null);
-  const [configDirty, setConfigDirty] = useState(false);
+  const [environmentDirty, setEnvironmentDirty] = useState(false);
+  const [rabbitDirty, setRabbitDirty] = useState(false);
+  const [configSaving, setConfigSaving] = useState<ConfigurationSection | null>(null);
   const [selectedAgent, setSelectedAgent] = useState<string | null>(null);
   const [presets, setPresets] = useState<RabbitProfile[]>([]);
   const [action, setAction] = useState(0);
@@ -84,6 +87,7 @@ export function Dashboard() {
   const [trainingRequest, setTrainingRequest] = useState<"starting" | "stopping" | null>(null);
   const [trainingError, setTrainingError] = useState<string | null>(null);
   const brainWindow = useRef<Window | null>(null);
+  const configDirty = environmentDirty || rabbitDirty;
 
   const openBrain = useCallback((identifier: string) => {
     setSelectedAgent(identifier);
@@ -245,12 +249,7 @@ export function Dashboard() {
         : withSharedEnvironment;
     });
     setLastConfig(updated);
-    if (selectedAgent) setConfigRabbitId(selectedAgent);
   }, [selectedAgent]);
-
-  const handleDirtyChange = useCallback((dirty: boolean) => {
-    setConfigDirty(dirty);
-  }, []);
 
   async function control(path: string, body?: unknown) {
     const trainingRequestType = path === "/training/start" ? "starting"
@@ -325,7 +324,7 @@ export function Dashboard() {
   }, [catalogRevision, completedRun]);
 
   return (
-    <main className="dashboard-shell">
+    <main className="dashboard-shell simulation-dashboard">
       <TopNavigation
         current="simulation"
         meta={<><span className={`connection-dot ${connected ? "online" : ""}`} />{connected ? "Live connection" : "Reconnecting"}<i />Simulation dashboard</>}
@@ -339,6 +338,27 @@ export function Dashboard() {
       {error && <div className="error-banner" role="status"><span>Backend notice</span>{error}<button onClick={() => window.location.reload()}>Retry</button></div>}
 
       <section className="workspace">
+        <aside className="panel environment-panel" aria-labelledby="environment-settings-heading">
+          <div className="panel-header">
+            <div><p className="section-label">WORLD CONFIGURATION</p><h2 id="environment-settings-heading">Environment settings</h2></div>
+            {configLoaded && <span className={`metrics-source ${environmentDirty ? "config-unsaved" : ""}`}>{environmentDirty ? "UNSAVED CHANGES" : "BACKEND VALIDATED"}</span>}
+          </div>
+          <div className="environment-content">
+            {snapshot && selected && config ? <EnvironmentSettings
+              rabbitId={selected.identifier}
+              configLoaded={configLoaded}
+              config={config}
+              running={running ?? false}
+              configLocked={liveTraining}
+              saving={configSaving}
+              onSavingChange={setConfigSaving}
+              onConfigChange={handleConfigChange}
+              onDirtyChange={setEnvironmentDirty}
+              onError={setError}
+            /> : <p className="config-scope">Waiting for simulation settings…</p>}
+          </div>
+        </aside>
+
         <div className="panel world-panel">
           <div className="panel-header"><div><p className="section-label">ENVIRONMENT</p><h2>World view</h2></div><div className="world-status"><span className="live-dot" />{running ? "LIVE" : "STATIC"}<i />{snapshot?.dimensions.width ?? "—"} × {snapshot?.dimensions.height ?? "—"}</div></div>
           {snapshot ? (
@@ -442,11 +462,12 @@ export function Dashboard() {
         rabbitName={selected.display_name}
         configLoaded={configLoaded}
         config={config}
-        running={running ?? false}
         policyLoaded={selected.policy_loaded}
         configLocked={liveTraining}
+        saving={configSaving}
+        onSavingChange={setConfigSaving}
         onConfigChange={handleConfigChange}
-        onDirtyChange={handleDirtyChange}
+        onDirtyChange={setRabbitDirty}
         onError={setError}
       />}
 
