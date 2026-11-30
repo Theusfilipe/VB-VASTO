@@ -160,6 +160,16 @@ export type SimulationConfig = {
   };
 };
 
+export type ParameterPresetKind = "physiology" | "brain";
+export type ParameterPresetData =
+  | { kind: "physiology"; display_name: string; parameters: RabbitPhysiologyConfig }
+  | { kind: "brain"; display_name: string; parameters: BrainConfig };
+export type ParameterPreset = ParameterPresetData & {
+  schema_version: 1;
+  identifier: string;
+};
+export type PhysiologyPreset = Extract<ParameterPreset, { kind: "physiology" }>;
+
 export type PolicyCatalog = {
   configured: boolean;
   policies: string[];

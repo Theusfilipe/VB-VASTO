@@ -397,7 +397,9 @@ class SimulationManager:
     async def delete_rabbit_preset(self, preset_id: UUID) -> None:
         await asyncio.to_thread(RabbitPresetStore(self.models_directory).delete, preset_id)
 
-    async def load_rabbit_preset(self, preset_id: UUID) -> AgentSnapshot:
+    async def load_rabbit_preset(
+        self, preset_id: UUID, name: str | None = None,
+    ) -> AgentSnapshot:
         profile = await asyncio.to_thread(
             RabbitPresetStore(self.models_directory).get, preset_id,
         )
@@ -405,7 +407,7 @@ class SimulationManager:
         physiology_values["metabolism"] = MetabolismConfig(**physiology_values["metabolism"])
         physiology = RabbitPhysiologyConfig(**physiology_values)
         brain = BrainConfig(**profile.brain.model_dump())
-        state = await self._create_from_preset(profile, physiology, brain)
+        state = await self._create_from_preset(profile, physiology, brain, name)
         if profile.model_name:
             model_path = self._trusted_checkpoint(profile.model_name)
             try:
@@ -440,13 +442,14 @@ class SimulationManager:
 
     async def _create_from_preset(
         self, profile: RabbitProfile, physiology: RabbitPhysiologyConfig, brain: BrainConfig,
+        name: str | None,
     ) -> RabbitState:
         async with self._lock:
             self._ensure_training_stopped()
             if self._training_snapshot is not None:
                 raise RuntimeError("Return to the simulation before loading a rabbit preset")
             state = self.population.create(
-                profile.display_name, physiology, brain,
+                profile.display_name if name is None else name, physiology, brain,
                 policy_name=profile.model_name, preset_id=profile.identifier,
             )
             return state

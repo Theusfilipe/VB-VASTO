@@ -20,6 +20,7 @@ from adaptive_ai.environments.rabbit_survival.config import (
 )
 from adaptive_ai.mechanics.metabolism import MetabolismConfig
 from backend.app.manager import SNAPSHOT_RATE, SimulationManager
+from backend.app.parameter_presets import router as parameter_presets_router
 from backend.app.schemas import (
     AgentSnapshot,
     BrainConfigSchema,
@@ -58,11 +59,12 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
 
 
 app = FastAPI(title="Adaptive AI Simulation API", version="0.1.0", lifespan=lifespan)
+app.include_router(parameter_presets_router)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=os.getenv("DASHBOARD_ORIGINS", "http://localhost:3000,http://127.0.0.1:3000").split(","),
     allow_credentials=False,
-    allow_methods=["DELETE", "GET", "PATCH", "POST"],
+    allow_methods=["DELETE", "GET", "PATCH", "POST", "PUT"],
     allow_headers=["Content-Type"],
 )
 
@@ -197,9 +199,13 @@ async def list_rabbit_presets(request: Request) -> tuple[RabbitProfile, ...]:
 
 
 @app.post("/simulation/rabbit-presets/{preset_id}/load", response_model=AgentSnapshot)
-async def load_rabbit_preset(preset_id: UUID, request: Request) -> AgentSnapshot:
+async def load_rabbit_preset(
+    preset_id: UUID, request: Request, body: RabbitRenameRequest | None = None,
+) -> AgentSnapshot:
     try:
-        return await manager_from(request).load_rabbit_preset(preset_id)
+        return await manager_from(request).load_rabbit_preset(
+            preset_id, None if body is None else body.display_name,
+        )
     except LookupError as error:
         raise HTTPException(status_code=404, detail=str(error)) from error
     except RuntimeError as error:

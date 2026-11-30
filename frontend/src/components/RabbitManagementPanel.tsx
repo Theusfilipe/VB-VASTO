@@ -1,39 +1,32 @@
 "use client";
 
-import { useState } from "react";
-import { API_URL } from "@/lib/types";
-import type { AgentSnapshot, RabbitProfile, SimulationSnapshot } from "@/lib/types";
+import { useEffect, useRef, useState } from "react";
+import type { ReactNode } from "react";
+import { apiRequest as request } from "@/lib/api";
+import type {
+  AgentSnapshot, PhysiologyPreset, RabbitProfile, SimulationConfig, SimulationSnapshot,
+} from "@/lib/types";
 
 type Props = {
   rabbits: AgentSnapshot[];
   selectedId: string | null;
   presets: RabbitProfile[];
   hasUnsavedConfig: boolean;
+  configLocked: boolean;
+  policyControls: ReactNode;
   onSelect: (identifier: string) => void;
   onSnapshot: (snapshot: SimulationSnapshot, selectedId?: string) => void;
   onPresetsChange: (presets: RabbitProfile[]) => void;
   onError: (message: string | null) => void;
 };
 
-async function request<T>(path: string, method = "GET", body?: unknown): Promise<T> {
-  const response = await fetch(`${API_URL}${path}`, {
-    method,
-    headers: body === undefined ? undefined : { "Content-Type": "application/json" },
-    body: body === undefined ? undefined : JSON.stringify(body),
-    cache: "no-store",
-  });
-  if (!response.ok) {
-    const detail = await response.json().catch(() => null);
-    throw new Error(detail?.detail ?? `Backend returned ${response.status}`);
-  }
-  return response.json() as Promise<T>;
-}
-
 export function RabbitManagementPanel({
   rabbits,
   selectedId,
   presets,
   hasUnsavedConfig,
+  configLocked,
+  policyControls,
   onSelect,
   onSnapshot,
   onPresetsChange,
@@ -41,10 +34,20 @@ export function RabbitManagementPanel({
 }: Props) {
   const [presetId, setPresetId] = useState("");
   const [presetName, setPresetName] = useState("");
+  const [newRabbitName, setNewRabbitName] = useState<string | null>(null);
+  const [defaultRabbitName, setDefaultRabbitName] = useState("");
+  const [physiologySelections, setPhysiologySelections] = useState<Record<string, string>>({});
+  const [physiologyPresets, setPhysiologyPresets] = useState<PhysiologyPreset[]>([]);
   const [rabbitNames, setRabbitNames] = useState<Record<string, string>>({});
   const [pending, setPending] = useState(false);
+  const [dialogError, setDialogError] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
+  const addDialog = useRef<HTMLDialogElement>(null);
+  const addButton = useRef<HTMLButtonElement>(null);
   const selected = rabbits.find((rabbit) => rabbit.identifier === selectedId);
   const selectedPreset = presets.find((preset) => preset.identifier === presetId);
+  const rabbitName = newRabbitName ?? selectedPreset?.display_name ?? defaultRabbitName;
+  const physiologyPresetId = selectedId ? physiologySelections[selectedId] ?? "" : "";
   const activeName = selectedId
     ? rabbitNames[selectedId] ?? selected?.display_name ?? ""
     : "";
@@ -58,16 +61,42 @@ export function RabbitManagementPanel({
     onPresetsChange(await request<RabbitProfile[]>("/simulation/rabbit-presets"));
   }
 
-  async function run(operation: () => Promise<void>) {
+  useEffect(() => {
+    let active = true;
+    void request<PhysiologyPreset[]>("/simulation/parameter-presets/physiology").then(
+      (next) => {
+        if (active) setPhysiologyPresets(next);
+      },
+    ).catch((reason: unknown) => {
+      if (active) {
+        onError(reason instanceof Error ? reason.message : "Could not load physiology presets.");
+      }
+    });
+    return () => { active = false; };
+  }, [onError]);
+
+  async function run(operation: () => Promise<void>, inDialog = false) {
     setPending(true);
     onError(null);
+    setDialogError(null);
+    setNotice(null);
     try {
       await operation();
     } catch (reason) {
-      onError(reason instanceof Error ? reason.message : "Rabbit management request failed.");
+      const message = reason instanceof Error ? reason.message : "Rabbit management request failed.";
+      if (inDialog) setDialogError(message);
+      else onError(message);
     } finally {
       setPending(false);
     }
+  }
+
+  function openAddDialog() {
+    setPresetId("");
+    setNewRabbitName(null);
+    setDefaultRabbitName(`Rabbit ${rabbits.length + 1}`);
+    setDialogError(null);
+    addDialog.current?.showModal();
   }
 
   return (
@@ -78,18 +107,26 @@ export function RabbitManagementPanel({
       </div>
       <div className="rabbit-roster" role="list" aria-label="Rabbits in this simulation">
         {rabbits.map((rabbit) => (
-          <button
-            type="button"
-            className={`rabbit-card ${rabbit.identifier === selectedId ? "rabbit-card-selected" : ""}`}
-            key={rabbit.identifier}
-            onClick={() => onSelect(rabbit.identifier)}
-            aria-pressed={rabbit.identifier === selectedId}
-          >
-            <span className="rabbit-card-icon" aria-hidden="true" />
-            <span className="rabbit-card-copy"><b>{rabbit.display_name}</b><small>{rabbit.active ? "Active" : rabbit.alive ? "Episode complete" : "Deceased"}</small></span>
-            <span className={`rabbit-policy-dot ${rabbit.policy_loaded ? "rabbit-policy-loaded" : ""}`} title={rabbit.policy_loaded ? `Using ${rabbit.policy_name}` : rabbit.policy_name ? `Checkpoint unavailable: ${rabbit.policy_name}` : "No assigned brain"} />
-          </button>
+          <div role="listitem" key={rabbit.identifier}>
+            <button
+              type="button"
+              className={`rabbit-card ${rabbit.identifier === selectedId ? "rabbit-card-selected" : ""}`}
+              onClick={() => onSelect(rabbit.identifier)}
+              aria-pressed={rabbit.identifier === selectedId}
+            >
+              <span className="rabbit-card-icon" aria-hidden="true" />
+              <span className="rabbit-card-copy"><b>{rabbit.display_name}</b><small>{rabbit.active ? "Active" : rabbit.alive ? "Episode complete" : "Deceased"}</small></span>
+              <span className={`rabbit-policy-dot ${rabbit.policy_loaded ? "rabbit-policy-loaded" : ""}`} title={rabbit.policy_loaded ? `Using ${rabbit.policy_name}` : rabbit.policy_name ? `Checkpoint unavailable: ${rabbit.policy_name}` : "No assigned brain"} />
+            </button>
+          </div>
         ))}
+        <div role="listitem">
+          <button ref={addButton} type="button" className="button button-primary rabbit-add-button"
+            disabled={pending || configLocked} onClick={openAddDialog}
+            title={configLocked ? "Return to simulation before adding rabbits." : undefined}>
+            <span aria-hidden="true">+</span> Add rabbit
+          </button>
+        </div>
       </div>
       {selected && (
         <div className="rabbit-management-fields">
@@ -120,47 +157,110 @@ export function RabbitManagementPanel({
           </div>
         </div>
       )}
+      {policyControls}
       <div className="rabbit-presets">
-        <label className="config-field">
-          <span>Saved rabbit presets</span>
-          <select value={presetId} onChange={(event) => {
-            const value = event.target.value;
-            setPresetId(value);
-            const preset = presets.find((item) => item.identifier === value);
-            if (preset) setPresetName(preset.display_name);
-          }}>
-            <option value="">Choose a saved rabbit</option>
-            {presets.map((preset) => <option key={preset.identifier} value={preset.identifier}>{preset.display_name}</option>)}
-          </select>
-          <small>Preset profiles store physiology, training settings, and an optional checkpoint reference.</small>
-        </label>
-        <div className="rabbit-management-actions">
-          <button type="button" className="button button-outline" disabled={pending || !presetId} onClick={() => void run(async () => {
-            const rabbit = await request<AgentSnapshot>(`/simulation/rabbit-presets/${presetId}/load`, "POST");
+          <label className="config-field">
+            <span>Saved physiology presets</span>
+            <select
+              value={physiologyPresetId}
+              disabled={pending || configLocked || !selected}
+              title={configLocked ? "Return to simulation before applying rabbit settings." : undefined}
+              onChange={(event) => {
+                const preset = physiologyPresets.find((item) => item.identifier === event.target.value);
+                if (!selected || !preset) return;
+                void run(async () => {
+                  await request<SimulationConfig>(
+                    `/simulation/config/physiology?rabbit_id=${encodeURIComponent(selected.identifier)}`,
+                    "PATCH", preset.parameters,
+                  );
+                  setPhysiologySelections((current) => ({ ...current, [selected.identifier]: preset.identifier }));
+                  await refreshSnapshot(selected.identifier);
+                  setNotice(`Applied ${preset.display_name} to ${selected.display_name}.`);
+                });
+              }}
+            >
+              <option value="" disabled>Choose a physiology preset</option>
+              {physiologyPresets.map((preset) => (
+                <option key={preset.identifier} value={preset.identifier}>
+                  {preset.display_name}
+                </option>
+              ))}
+            </select>
+            <small>
+              Choosing a preset applies it to the selected rabbit. Its brain settings and policy remain unchanged.
+            </small>
+          </label>
+      </div>
+      {notice && <p className="config-scope" role="status">{notice}</p>}
+      <dialog ref={addDialog} className="panel policy-dialog rabbit-add-dialog"
+        aria-labelledby="add-rabbit-heading" aria-describedby="add-rabbit-description"
+        onCancel={(event) => { if (pending) event.preventDefault(); }}
+        onClose={() => addButton.current?.focus()}>
+        <form onSubmit={(event) => {
+          event.preventDefault();
+          void run(async () => {
+            const body = { display_name: rabbitName.trim() };
+            const rabbit = presetId
+              ? await request<AgentSnapshot>(`/simulation/rabbit-presets/${presetId}/load`, "POST", body)
+              : await request<AgentSnapshot>("/simulation/rabbits", "POST", body);
             await refreshSnapshot(rabbit.identifier);
-          })}>Load preset</button>
-          <button type="button" className="button button-outline" disabled={pending || !selectedPreset || !presetName.trim()} onClick={() => void run(async () => {
-            await request<RabbitProfile>(`/simulation/rabbit-presets/${presetId}/rename`, "POST", { display_name: presetName.trim() });
-            await refreshPresets();
-          })}>Rename preset</button>
-          <button type="button" className="button button-outline" disabled={pending || !selectedPreset} onClick={() => void run(async () => {
-            const target = selectedPreset;
-            if (!target || !window.confirm(`Delete the saved preset “${target.display_name}”? Its PPO checkpoint will not be deleted.`)) return;
-            await request(`/simulation/rabbit-presets/${presetId}`, "DELETE");
-            setPresetId("");
-            await refreshPresets();
-          })}>Delete preset</button>
-        </div>
-      </div>
-      <div className="rabbit-management-footer">
-        <button type="button" className="button button-primary" disabled={pending} onClick={() => void run(async () => {
-          const rabbit = await request<AgentSnapshot>("/simulation/rabbits", "POST", {
-            display_name: activeName.trim() || `Rabbit ${rabbits.length + 1}`,
-          });
-          await refreshSnapshot(rabbit.identifier);
-        })}>Add rabbit</button>
-        {hasUnsavedConfig && <span role="status">Apply configuration changes before saving a preset.</span>}
-      </div>
+            addDialog.current?.close();
+          }, true);
+        }}>
+          <h2 id="add-rabbit-heading">Add rabbit</h2>
+          <p id="add-rabbit-description">Create a blank rabbit with default settings, or add one from a saved rabbit preset.</p>
+          <fieldset className="rabbit-add-fields" disabled={pending}>
+            <label className="config-field">
+              <span>Rabbit source</span>
+              <select autoFocus value={presetId} onChange={(event) => {
+                const value = event.target.value;
+                setPresetId(value);
+                const preset = presets.find((item) => item.identifier === value);
+                if (preset) setPresetName(preset.display_name);
+                setDialogError(null);
+              }}>
+                <option value="">Blank rabbit (default settings)</option>
+                {presets.map((preset) => <option key={preset.identifier} value={preset.identifier}>{preset.display_name}</option>)}
+              </select>
+            </label>
+            <label className="config-field">
+              <span>Rabbit name</span>
+              <input required maxLength={80} value={rabbitName} onChange={(event) => setNewRabbitName(event.target.value)} />
+            </label>
+            {selectedPreset && (
+              <>
+                <p className="config-scope">Uses the physiology, brain parameters, and optional policy checkpoint saved in {selectedPreset.display_name}.</p>
+                <details className="rabbit-preset-management">
+                  <summary>Manage saved preset</summary>
+                  <label className="config-field">
+                    <span>Preset name</span>
+                    <input maxLength={80} value={presetName} onChange={(event) => setPresetName(event.target.value)} />
+                  </label>
+                  <div className="rabbit-management-actions">
+                    <button type="button" className="button button-outline" disabled={!presetName.trim() || presetName.trim() === selectedPreset.display_name} onClick={() => void run(async () => {
+                      await request(`/simulation/rabbit-presets/${presetId}/rename`, "POST", { display_name: presetName.trim() });
+                      await refreshPresets();
+                    }, true)}>Rename preset</button>
+                    <button type="button" className="button button-delete" onClick={() => void run(async () => {
+                      if (!window.confirm(`Delete the saved preset "${selectedPreset.display_name}"? Its PPO checkpoint will not be deleted.`)) return;
+                      await request(`/simulation/rabbit-presets/${presetId}`, "DELETE");
+                      setPresetId("");
+                      await refreshPresets();
+                    }, true)}>Delete preset</button>
+                  </div>
+                </details>
+              </>
+            )}
+          </fieldset>
+          {dialogError && <p className="policy-delete-error" role="alert">{dialogError}</p>}
+          <div className="control-row">
+            <button type="button" className="button button-outline" disabled={pending} onClick={() => addDialog.current?.close()}>Cancel</button>
+            <button type="submit" className="button button-primary" disabled={pending || !rabbitName.trim()}>
+              {pending ? "Working..." : presetId ? "Add from preset" : "Create blank rabbit"}
+            </button>
+          </div>
+        </form>
+      </dialog>
     </section>
   );
 }

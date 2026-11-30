@@ -2,8 +2,7 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { WorldCanvas } from "@/components/WorldCanvas";
-import { ConfigurationPanel, EnvironmentSettings } from "@/components/ConfigurationPanel";
-import type { ConfigurationSection } from "@/components/ConfigurationPanel";
+import { EnvironmentSettings } from "@/components/ConfigurationPanel";
 import { TrainingMetrics } from "@/components/TrainingMetrics";
 import { RabbitManagementPanel } from "@/components/RabbitManagementPanel";
 import { TopNavigation } from "@/components/TopNavigation";
@@ -65,8 +64,7 @@ export function Dashboard() {
   const [lastConfig, setLastConfig] = useState<SimulationConfig | null>(null);
   const [configRabbitId, setConfigRabbitId] = useState<string | null>(null);
   const [environmentDirty, setEnvironmentDirty] = useState(false);
-  const [rabbitDirty, setRabbitDirty] = useState(false);
-  const [configSaving, setConfigSaving] = useState<ConfigurationSection | null>(null);
+  const [configSaving, setConfigSaving] = useState(false);
   const [selectedAgent, setSelectedAgent] = useState<string | null>(null);
   const [presets, setPresets] = useState<RabbitProfile[]>([]);
   const [action, setAction] = useState(0);
@@ -77,6 +75,7 @@ export function Dashboard() {
   const [trainingEpisodeLimit, setTrainingEpisodeLimit] = useState("");
   const [trainingSeed, setTrainingSeed] = useState("0");
   const [trainingName, setTrainingName] = useState("");
+  const [executionTab, setExecutionTab] = useState<"simulation" | "training" | null>(null);
   const [policyChoices, setPolicyChoices] = useState<Record<string, string>>({});
   const [catalog, setCatalog] = useState<PolicyCatalog | null>(null);
   const [catalogError, setCatalogError] = useState<string | null>(null);
@@ -87,7 +86,6 @@ export function Dashboard() {
   const [trainingRequest, setTrainingRequest] = useState<"starting" | "stopping" | null>(null);
   const [trainingError, setTrainingError] = useState<string | null>(null);
   const brainWindow = useRef<Window | null>(null);
-  const configDirty = environmentDirty || rabbitDirty;
 
   const openBrain = useCallback((identifier: string) => {
     setSelectedAgent(identifier);
@@ -288,6 +286,7 @@ export function Dashboard() {
 
   const running = snapshot?.status === "running";
   const liveTraining = snapshot?.execution_mode === "training";
+  const activeExecutionTab = executionTab ?? (liveTraining ? "training" : "simulation");
   const trainingRunning = running && liveTraining;
   const completedRun = liveTraining && !running ? snapshot?.training_run : null;
   const activePolicy = selected?.policy_name;
@@ -345,7 +344,6 @@ export function Dashboard() {
           </div>
           <div className="environment-content">
             {snapshot && selected && config ? <EnvironmentSettings
-              rabbitId={selected.identifier}
               configLoaded={configLoaded}
               config={config}
               running={running ?? false}
@@ -384,56 +382,67 @@ export function Dashboard() {
               </div>
               {!liveTraining && !running && selected && !selected.active && <p>Reset the world to start a new episode.</p>}
             </section>
-            <section className="control-section" aria-labelledby="simulation-heading">
-              <h3 id="simulation-heading">Run simulation</h3>
-              <p>{liveTraining ? "Load a saved policy or return to the simulation before running it." : activePolicy ? <>Selected rabbit policy: <strong>{catalog?.names[activePolicy] ?? activePolicy}</strong>. Other rabbits use their own assigned brains.</> : "Rabbits without assigned policies idle unless manually controlled."}</p>
-              <div className="control-row">
-                <button className="button button-primary" disabled={blocked || running || liveTraining} onClick={() => void control("/simulation/start")}>{activePolicy ? "Run policy" : "Run idle simulation"}</button>
-                <button className="button button-outline" disabled={blocked || !running || liveTraining} onClick={() => void control("/simulation/pause")}>Pause simulation</button>
-                <div className="speed-control"><span>SPEED</span><div>{speeds.map((speed) => <button key={speed} disabled={blocked || liveTraining} onClick={() => void control("/simulation/speed", { speed })} className={snapshot?.speed === speed ? "speed-active" : ""} aria-pressed={snapshot?.speed === speed}>{speed}×</button>)}</div></div>
+            <section className="control-section execution-controls" aria-label="Simulation and training">
+              <div className="execution-tabs" role="tablist" aria-label="Execution controls"
+                onKeyDown={(event) => {
+                  let next: "simulation" | "training";
+                  if (event.key === "Home") next = "simulation";
+                  else if (event.key === "End") next = "training";
+                  else if (event.key === "ArrowLeft" || event.key === "ArrowRight") {
+                    next = activeExecutionTab === "simulation" ? "training" : "simulation";
+                  } else return;
+                  event.preventDefault();
+                  setExecutionTab(next);
+                  document.getElementById(`execution-tab-${next}`)?.focus();
+                }}>
+                {(["simulation", "training"] as const).map((tab) => (
+                  <button type="button" role="tab" className="execution-tab" key={tab}
+                    id={`execution-tab-${tab}`} aria-controls={`execution-panel-${tab}`}
+                    aria-selected={activeExecutionTab === tab}
+                    tabIndex={activeExecutionTab === tab ? 0 : -1}
+                    onClick={() => setExecutionTab(tab)}>
+                    {tab === "simulation" ? "Run simulation" : "Training model"}
+                  </button>
+                ))}
               </div>
-              <div className="control-row">
-                <select className="action-select policy-select" aria-label={`Saved policy for ${selected?.display_name ?? "rabbit"}`} value={policyName} onChange={(event) => {
-                  if (selectedAgent) setPolicyChoices((current) => ({ ...current, [selectedAgent]: event.target.value }));
-                }} disabled={blocked || running || !catalog?.policies.length}>
-                  <option value="">Select a saved policy</option>
-                  {catalog?.policies.map((name) => <option key={name} value={name}>{catalog.names[name] ? `${catalog.names[name]} · ${name}` : name}</option>)}
-                </select>
-                <button className="button button-outline" disabled={blocked || running || !policyName || !selectedAgent} onClick={() => void control(`/simulation/policy?rabbit_id=${encodeURIComponent(selectedAgent ?? "")}`, { model_name: policyName })}>Load policy</button>
-                <button className="button button-outline" disabled={blocked || running || !activePolicy || !selectedAgent} onClick={() => void control(`/simulation/policy/unload?rabbit_id=${encodeURIComponent(selectedAgent ?? "")}`)}>Unload policy</button>
-                <button className="button button-outline" onClick={() => setCatalogRevision((current) => current + 1)}>Refresh policies</button>
+              <div className="execution-tab-panel" role="tabpanel" id="execution-panel-simulation"
+                aria-labelledby="execution-tab-simulation" hidden={activeExecutionTab !== "simulation"} tabIndex={0}>
+                <p>{liveTraining ? "Load a saved policy or return to the simulation before running it." : activePolicy ? <>Selected rabbit policy: <strong>{catalog?.names[activePolicy] ?? activePolicy}</strong>. Other rabbits use their own assigned brains.</> : "Rabbits without assigned policies idle unless manually controlled."}</p>
+                <div className="control-row">
+                  <button className="button button-primary" disabled={blocked || running || liveTraining} onClick={() => void control("/simulation/start")}>Run simulation</button>
+                  <button className="button button-outline" disabled={blocked || !running || liveTraining} onClick={() => void control("/simulation/pause")}>Pause simulation</button>
+                  <div className="speed-control"><span>SPEED</span><div>{speeds.map((speed) => <button key={speed} disabled={blocked || liveTraining} onClick={() => void control("/simulation/speed", { speed })} className={snapshot?.speed === speed ? "speed-active" : ""} aria-pressed={snapshot?.speed === speed}>{speed}×</button>)}</div></div>
+                </div>
               </div>
-              <p>Loading a policy uses its saved perception radius while keeping the configured environment and rabbit physiology. Unload it, or apply a new radius under Brain &amp; training, to change the perception radius.</p>
-              {catalogError ? <p role="status">{catalogError}</p> : catalog?.configured === false ? <p>Set <code>ADAPTIVE_AI_MODELS_DIR</code> on the backend to list saved policies and enable training.</p> : catalog?.policies.length === 0 ? <p>No saved policies found. Train a new policy, or put a trusted checkpoint and its <code>config.json</code> in the configured models directory and refresh.</p> : null}
-            </section>
-            <section className="control-section" aria-labelledby="training-heading">
-              <h3 id="training-heading">Training</h3>
-              <p>Train a new PPO policy in a separate simulation. Load its saved checkpoint under Run simulation to use it.</p>
-              <p>{trainingBudget === "steps" ? "PPO finishes its current rollout, so the step budget is a minimum." : "Training stops at the requested number of completed episodes. PPO only learns from full rollouts, so very short runs may save a policy before its first update."}</p>
-              <div className="control-row">
-                <label>Session name <input type="text" maxLength={80} placeholder="Optional" value={trainingName} onChange={(event) => setTrainingName(event.target.value)} disabled={trainingRunning} /></label>
-                <label>Training budget <select className="action-select" value={trainingBudget} onChange={(event) => setTrainingBudget(event.target.value === "episodes" ? "episodes" : "steps")} disabled={trainingRunning}><option value="steps">Steps</option><option value="episodes">Episodes</option></select></label>
-                {trainingBudget === "steps"
-                  ? <label>Training steps <input type="number" min={512} max={5000000} value={trainingSteps} onChange={(event) => setTrainingSteps(event.target.value)} disabled={trainingRunning} /></label>
-                  : <label>Training episodes <input type="number" min={1} max={10000} value={trainingEpisodes} onChange={(event) => setTrainingEpisodes(event.target.value)} disabled={trainingRunning} /></label>}
-                <label>Max steps per episode <input type="number" min={1} max={10000} value={trainingEpisodeLimit} placeholder="Use world limit" onChange={(event) => setTrainingEpisodeLimit(event.target.value)} disabled={trainingRunning} /></label>
-                <label>Training seed <input type="number" min={0} max={4294967295} value={trainingSeed} onChange={(event) => setTrainingSeed(event.target.value)} disabled={trainingRunning} /></label>
-                {trainingRunning
-                  ? <button className="button button-outline" disabled={blocked} onClick={() => void control("/training/stop")}>{trainingRequest === "stopping" ? "Stopping training…" : "Stop training"}</button>
-                  : <button className="button button-primary" disabled={blocked || running || trainingHint !== null} onClick={() => void control("/training/start", {
-                    ...(trainingBudget === "steps" ? { total_steps: totalSteps } : { total_episodes: totalEpisodes }),
-                    max_episode_steps: episodeLimit,
-                    seed: parsedTrainingSeed,
-                    ...(trainingName.trim() ? { display_name: trainingName.trim() } : {}),
-                    ...(selectedAgent ? { rabbit_id: selectedAgent } : {}),
-                  })}>{trainingRequest === "starting" ? "Starting training…" : "Start live training"}</button>}
-                {completedRun && <button className="button button-outline" disabled={blocked} onClick={() => void control("/simulation/pause")}>Return to simulation</button>}
+              <div className="execution-tab-panel" role="tabpanel" id="execution-panel-training"
+                aria-labelledby="execution-tab-training" hidden={activeExecutionTab !== "training"} tabIndex={0}>
+                <p>Train a new PPO policy in a separate simulation. Load its saved checkpoint under Rabbit management to use it.</p>
+                <p>{trainingBudget === "steps" ? "PPO finishes its current rollout, so the step budget is a minimum." : "Training stops at the requested number of completed episodes. PPO only learns from full rollouts, so very short runs may save a policy before its first update."}</p>
+                <div className="control-row">
+                  <label>Session name <input type="text" maxLength={80} placeholder="Optional" value={trainingName} onChange={(event) => setTrainingName(event.target.value)} disabled={trainingRunning} /></label>
+                  <label>Training budget <select className="action-select" value={trainingBudget} onChange={(event) => setTrainingBudget(event.target.value === "episodes" ? "episodes" : "steps")} disabled={trainingRunning}><option value="steps">Steps</option><option value="episodes">Episodes</option></select></label>
+                  {trainingBudget === "steps"
+                    ? <label>Training steps <input type="number" min={512} max={5000000} value={trainingSteps} onChange={(event) => setTrainingSteps(event.target.value)} disabled={trainingRunning} /></label>
+                    : <label>Training episodes <input type="number" min={1} max={10000} value={trainingEpisodes} onChange={(event) => setTrainingEpisodes(event.target.value)} disabled={trainingRunning} /></label>}
+                  <label>Max steps per episode <input type="number" min={1} max={10000} value={trainingEpisodeLimit} placeholder="Use world limit" onChange={(event) => setTrainingEpisodeLimit(event.target.value)} disabled={trainingRunning} /></label>
+                  <label>Training seed <input type="number" min={0} max={4294967295} value={trainingSeed} onChange={(event) => setTrainingSeed(event.target.value)} disabled={trainingRunning} /></label>
+                  {trainingRunning
+                    ? <button className="button button-outline" disabled={blocked} onClick={() => void control("/training/stop")}>{trainingRequest === "stopping" ? "Stopping training…" : "Stop training"}</button>
+                    : <button className="button button-primary" disabled={blocked || running || trainingHint !== null} onClick={() => void control("/training/start", {
+                      ...(trainingBudget === "steps" ? { total_steps: totalSteps } : { total_episodes: totalEpisodes }),
+                      max_episode_steps: episodeLimit,
+                      seed: parsedTrainingSeed,
+                      ...(trainingName.trim() ? { display_name: trainingName.trim() } : {}),
+                      ...(selectedAgent ? { rabbit_id: selectedAgent } : {}),
+                    })}>{trainingRequest === "starting" ? "Starting training…" : "Start live training"}</button>}
+                  {completedRun && <button className="button button-outline" disabled={blocked} onClick={() => void control("/simulation/pause")}>Return to simulation</button>}
+                </div>
+                {!trainingRunning && trainingHint && <p role="status">{trainingHint}</p>}
+                {trainingError && <p role="alert"><strong>Training request failed:</strong> {trainingError}</p>}
+                {snapshot?.training_error && <p role="alert"><strong>Training stopped unexpectedly:</strong> {snapshot.training_error}</p>}
+                <p>Episodes can end before the limit if the rabbit starves. Leave the limit blank to use the current world&apos;s setting.</p>
+                {liveTraining && snapshot?.training_timesteps != null && <p>{snapshot.training_timesteps.toLocaleString()} training steps · {snapshot.training_episodes?.toLocaleString()} completed episodes · {snapshot.training_episode_limit} steps max per episode · {snapshot.training_name ?? snapshot.training_run}</p>}
               </div>
-              {!trainingRunning && trainingHint && <p role="status">{trainingHint}</p>}
-              {trainingError && <p role="alert"><strong>Training request failed:</strong> {trainingError}</p>}
-              {snapshot?.training_error && <p role="alert"><strong>Training stopped unexpectedly:</strong> {snapshot.training_error}</p>}
-              <p>Episodes can end before the limit if the rabbit starves. Leave the limit blank to use the current world&apos;s setting.</p>
-              {liveTraining && snapshot?.training_timesteps != null && <p>{snapshot.training_timesteps.toLocaleString()} training steps · {snapshot.training_episodes?.toLocaleString()} completed episodes · {snapshot.training_episode_limit} steps max per episode · {snapshot.training_name ?? snapshot.training_run}</p>}
             </section>
           </div>
         </div>
@@ -450,24 +459,29 @@ export function Dashboard() {
         rabbits={snapshot.agents}
         selectedId={selectedAgent}
         presets={presets}
-        hasUnsavedConfig={configDirty}
+        hasUnsavedConfig={environmentDirty}
+        configLocked={liveTraining}
+        policyControls={
+          <section className="control-section rabbit-policy-controls" aria-labelledby="rabbit-policy-heading">
+            <h3 id="rabbit-policy-heading">Saved policy for {selected?.display_name ?? "rabbit"}</h3>
+            <div className="control-row">
+              <select className="action-select policy-select" aria-label={`Saved policy for ${selected?.display_name ?? "rabbit"}`} value={policyName} onChange={(event) => {
+                if (selectedAgent) setPolicyChoices((current) => ({ ...current, [selectedAgent]: event.target.value }));
+              }} disabled={blocked || running || !catalog?.policies.length}>
+                <option value="">Select a saved policy</option>
+                {catalog?.policies.map((name) => <option key={name} value={name}>{catalog.names[name] ? `${catalog.names[name]} · ${name}` : name}</option>)}
+              </select>
+              <button className="button button-outline" disabled={blocked || running || !policyName || !selectedAgent} onClick={() => void control(`/simulation/policy?rabbit_id=${encodeURIComponent(selectedAgent ?? "")}`, { model_name: policyName })}>Load policy</button>
+              <button className="button button-outline" disabled={blocked || running || !activePolicy || !selectedAgent} onClick={() => void control(`/simulation/policy/unload?rabbit_id=${encodeURIComponent(selectedAgent ?? "")}`)}>Unload policy</button>
+              <button className="button button-outline" onClick={() => setCatalogRevision((current) => current + 1)}>Refresh policies</button>
+            </div>
+            <p>Loading a policy uses its saved perception radius while keeping the configured environment and rabbit physiology. Unload it, or apply a new radius in the Brain &amp; training tab, to change the perception radius.</p>
+            {catalogError ? <p role="status">{catalogError}</p> : catalog?.configured === false ? <p>Set <code>ADAPTIVE_AI_MODELS_DIR</code> on the backend to list saved policies and enable training.</p> : catalog?.policies.length === 0 ? <p>No saved policies found. Train a new policy, or put a trusted checkpoint and its <code>config.json</code> in the configured models directory and refresh.</p> : null}
+          </section>
+        }
         onSelect={setSelectedAgent}
         onSnapshot={handlePopulationSnapshot}
         onPresetsChange={setPresets}
-        onError={setError}
-      />}
-
-      {snapshot && selected && config && <ConfigurationPanel
-        rabbitId={selected.identifier}
-        rabbitName={selected.display_name}
-        configLoaded={configLoaded}
-        config={config}
-        policyLoaded={selected.policy_loaded}
-        configLocked={liveTraining}
-        saving={configSaving}
-        onSavingChange={setConfigSaving}
-        onConfigChange={handleConfigChange}
-        onDirtyChange={setRabbitDirty}
         onError={setError}
       />}
 

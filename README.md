@@ -145,8 +145,8 @@ use their defaults. For example:
 }
 ```
 
-Under **Rabbit settings → Brain & training**, apply PPO hyperparameters
-before starting a new training session. These values are saved in the run's
+In the **Brain & training** tab, choose the target rabbit and apply PPO
+hyperparameters before starting a new training session. These values are saved in the run's
 `config.json` and used to construct PPO. Existing checkpoints are not modified;
 CLI resume retains the checkpoint's optimizer and hyperparameters.
 Rollout length and batch size must both be at least 2 for advantage normalization,
@@ -245,6 +245,35 @@ remain unchanged. The initial rabbit starts with the existing default
 configuration, and users can save it as a preset. Older clients that send
 global settings requests continue to configure the primary rabbit.
 
+The **Physiology** and **Brain & training** tabs manage independent, named
+parameter presets. Use **New preset** to start from defaults, select a saved
+preset to edit it, **Save preset** to create or update it, and **Save as new**
+to keep a separate copy. **Delete preset** requires confirmation and only
+removes the saved parameters; existing rabbits and checkpoints are unchanged.
+These libraries persist under `ADAPTIVE_AI_MODELS_DIR/physiology-presets/` and
+`ADAPTIVE_AI_MODELS_DIR/brain-presets/` (inside `runs/` by default).
+
+In either tab, choose a **Target rabbit** and use **Copy rabbit settings** to
+populate the editor, or **Apply to rabbit** to apply the editor's current
+values to that rabbit only. Applying and saving are separate actions; unsaved
+values can be applied without creating a preset. **Refresh rabbits** updates
+the target list and training status after changes elsewhere. Applying a brain
+preset that changes a loaded policy's perception radius requires explicit
+confirmation to unload that policy. The separate brain inspector remains
+read-only, and training session budgets and start/stop controls remain on
+**Simulation**.
+
+Use **Add rabbit** at the end of the rabbit list in **Rabbit management** to
+choose a name and create a blank rabbit or add one from a saved rabbit preset.
+Preset rabbits initially use the preset's name, which can be changed without
+renaming the saved preset. Saved preset renaming and deletion are available
+under **Manage saved preset** in this dialog.
+
+For a quick physiology change, choose a saved entry under **Saved physiology
+presets** in **Rabbit management**. Selecting a preset immediately applies
+the physiology to the currently selected rabbit without changing its brain or
+policy; use the **Physiology** tab to create and manage these presets.
+
 Food spawn rate is the chance of a spawn event per simulation
 step; event quantities are selected uniformly between the configured bounds.
 Only uniform placement is currently implemented. Spawn and physiology changes
@@ -315,12 +344,17 @@ and live training. Before starting the backend, set `ADAPTIVE_AI_MODELS_DIR`
 to a trusted directory for checkpoints and training runs. For example, in
 PowerShell from the repository root: `$env:ADAPTIVE_AI_MODELS_DIR = ".\runs"`.
 
+The **Run simulation** and **Training model** tabs share one control panel.
+Switching tabs preserves entered training settings and does not start or stop
+the simulation or training. **Manual control** remains separate.
+
 - **Manual control:** Pause the simulation, choose an action, and click **Step once**.
   The selected action is used instead of the policy. **Reset world** starts a
   new episode.
-- **Run simulation:** Choose a checkpoint from **Saved policy**, click **Load policy**,
-  then **Run policy**. This does not train the policy. If no policy is loaded,
-  **Run idle simulation** advances the world using `IDLE` on every step.
+- **Run simulation:** In **Rabbit management**, select a rabbit, choose a
+  checkpoint from **Saved policy**, and click **Load policy**. Then click
+  **Run simulation**. This does not train the policy. Rabbits without loaded
+  policies use `IDLE` unless manually controlled.
   Use the **Policies** tab to name or rename saved checkpoints; these labels are
   stored in `.policy-names.json` in the models directory and do not rename or
   modify checkpoint files.
@@ -348,8 +382,8 @@ PowerShell from the repository root: `$env:ADAPTIVE_AI_MODELS_DIR = ".\runs"`.
   preserved. The API and saved configuration still use fractions (`0.4` for
   40%). Changing other settings does not refill eaten food; normal regeneration
   still follows the configured spawn rate.
-- **Training:** While the simulation is paused, choose a budget in **Steps** or
-  **Episodes** and click **Start live training**. An optional **Session name**
+- **Training:** Open **Training model** while the simulation is paused, choose
+  a budget in **Steps** or **Episodes**, and click **Start live training**. An optional **Session name**
   labels the run and its saved checkpoints; individual checkpoint names can
   still be changed in **Policies**. The name is stored in `training-name.txt`
   in the run directory, while the technical run ID stays unchanged.
@@ -369,8 +403,21 @@ Ordinary `train.py` remains headless and independent of the web service.
 
 ### API and execution model
 
+Parameter-only libraries use `GET` and `POST`
+`/simulation/parameter-presets/{kind}`, `PUT` and `DELETE`
+`/simulation/parameter-presets/{kind}/{identifier}`, and
+`GET /simulation/parameter-presets/{kind}/defaults`, where `kind` is
+`physiology` or `brain`. Save requests contain `kind`, `display_name`, and
+`parameters`; responses add a UUID `identifier` and `schema_version`.
+These endpoints never mutate live rabbits. Apply saved parameters through
+the existing `/simulation/config/physiology` or `/simulation/config/brain`
+PATCH endpoints with the target `rabbit_id`.
+
 - `GET /simulation/state` returns the latest immutable snapshot;
   `GET /simulation/config` returns the current environment configuration.
+- `POST /simulation/rabbit-presets/{preset_id}/load` creates a rabbit from a
+  saved preset. An optional `{"display_name": "Name"}` body names the new
+  rabbit without changing the preset; omitting it uses the preset's name.
 - `GET /simulation/agents/{agent_id}/brain` returns a read-only current-state
   PPO MLP inference preview. The corresponding neuron endpoint,
   `GET /simulation/agents/{agent_id}/brain/neurons/{branch}/{layer_index}/{neuron_index}`,

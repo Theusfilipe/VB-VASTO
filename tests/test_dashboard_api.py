@@ -848,6 +848,7 @@ def test_rabbit_presets_persist_and_checkpoint_remains_independent(tmp_path, mon
             f"/simulation/rabbit-presets/{preset['identifier']}/load",
         )
         assert loaded.status_code == 200, loaded.text
+        assert loaded.json()["display_name"] == "Moss"
         assert loaded.json()["policy_loaded"] is False
         assert "could not be loaded" in loaded.json()["policy_error"]
         loaded_config = client.get(
@@ -872,6 +873,47 @@ def test_rabbit_presets_persist_and_checkpoint_remains_independent(tmp_path, mon
         assert checkpoint.read_bytes() == b"checkpoint stays independent"
 
 
+def test_loading_rabbit_preset_with_custom_name_preserves_preset(tmp_path, monkeypatch) -> None:
+    monkeypatch.setenv("ADAPTIVE_AI_MODELS_DIR", str(tmp_path))
+    with TestClient(app) as client:
+        created = client.post("/simulation/rabbits", json={
+            "display_name": "Meadow template",
+            "physiology": {"plant_nutrition": 31},
+            "brain": {"gamma": 0.8},
+        })
+        assert created.status_code == 200, created.text
+        source = created.json()
+        saved = client.post(
+            f"/simulation/rabbits/{source['identifier']}/save-preset",
+        )
+        assert saved.status_code == 200, saved.text
+        preset = saved.json()
+        load_path = f"/simulation/rabbit-presets/{preset['identifier']}/load"
+
+        loaded = client.post(load_path, json={"display_name": "  Clover  "})
+        assert loaded.status_code == 200, loaded.text
+        rabbit = loaded.json()
+        assert rabbit["display_name"] == "Clover"
+        assert rabbit["identifier"] != source["identifier"]
+        assert rabbit["preset_id"] == preset["identifier"]
+        config = client.get(
+            f"/simulation/config?rabbit_id={rabbit['identifier']}",
+        ).json()
+        assert config["physiology"]["plant_nutrition"] == 31
+        assert config["brain"]["gamma"] == 0.8
+        presets = client.get("/simulation/rabbit-presets").json()
+        assert presets[0]["display_name"] == "Meadow template"
+
+        count = len(client.get("/simulation/rabbits").json())
+        for invalid_name in ("", "   ", "x" * 81):
+            rejected = client.post(load_path, json={"display_name": invalid_name})
+            assert rejected.status_code == 422, rejected.text
+        rabbits = client.get("/simulation/rabbits").json()
+        assert len(rabbits) == count
+        original = next(item for item in rabbits if item["identifier"] == source["identifier"])
+        assert original["display_name"] == "Meadow template"
+
+
 def test_preset_rejects_profile_id_that_does_not_match_filename(tmp_path) -> None:
     from backend.app.rabbit_presets import PresetStorageError, RabbitPresetStore
     from backend.app.schemas import RabbitProfile
@@ -885,6 +927,96 @@ def test_preset_rejects_profile_id_that_does_not_match_filename(tmp_path) -> Non
 
     with pytest.raises(PresetStorageError, match="identifier"):
         RabbitPresetStore(tmp_path).list()
+
+
+@pytest.mark.parametrize(("kind", "parameters", "updated_parameters"), [
+    ("physiology", {"metabolism": {"max_energy": 52}}, {"plant_nutrition": 31}),
+    ("brain", {"perception_radius": 3, "gamma": 0.8}, {"gamma": 0.9}),
+])
+def test_parameter_presets_crud_persist_independently(
+    tmp_path, monkeypatch, kind, parameters, updated_parameters,
+) -> None:
+    monkeypatch.setenv("ADAPTIVE_AI_MODELS_DIR", str(tmp_path))
+    path = f"/simulation/parameter-presets/{kind}"
+    checkpoint = tmp_path / "brain.zip"
+    checkpoint.write_bytes(b"checkpoint is independent")
+    with TestClient(app) as client:
+        before = client.get("/simulation/config").json()
+        assert client.get(path).json() == []
+        defaults = client.get(f"{path}/defaults")
+        assert defaults.status_code == 200
+        assert defaults.json() == before[kind]
+        created = client.post(path, json={
+            "kind": kind, "display_name": "  Meadow  ", "parameters": parameters,
+        })
+        assert created.status_code == 201, created.text
+        profile = created.json()
+        assert profile["display_name"] == "Meadow"
+        assert profile["kind"] == kind
+        assert (tmp_path / f"{kind}-presets" / f"{profile['identifier']}.json").is_file()
+        assert client.get("/simulation/config").json() == before
+        changed = {**profile["parameters"], **updated_parameters}
+        updated = client.put(f"{path}/{profile['identifier']}", json={
+            "kind": kind, "display_name": "Meadow updated", "parameters": changed,
+        })
+        assert updated.status_code == 200, updated.text
+        assert updated.json()["parameters"] == changed
+        assert updated.json()["identifier"] == profile["identifier"]
+        other_kind = "brain" if kind == "physiology" else "physiology"
+        assert client.get(f"/simulation/parameter-presets/{other_kind}").json() == []
+        assert client.get("/simulation/rabbit-presets").json() == []
+        assert client.get("/simulation/config").json() == before
+
+    with TestClient(app) as restarted:
+        persisted = restarted.get(path).json()
+        assert len(persisted) == 1
+        assert persisted[0]["parameters"] == changed
+        assert persisted[0]["display_name"] == "Meadow updated"
+        rabbit = restarted.post("/simulation/rabbits", json={}).json()
+        applied = restarted.patch(
+            f"/simulation/config/{kind}?rabbit_id={rabbit['identifier']}", json=changed,
+        )
+        assert applied.status_code == 200, applied.text
+        assert applied.json()[kind] == changed
+        assert restarted.get("/simulation/config").json() == before
+        assert restarted.delete(f"{path}/{profile['identifier']}").status_code == 200
+        assert restarted.get(path).json() == []
+        assert restarted.get(
+            f"/simulation/config?rabbit_id={rabbit['identifier']}",
+        ).json()[kind] == changed
+        assert checkpoint.read_bytes() == b"checkpoint is independent"
+        assert restarted.delete(f"{path}/{profile['identifier']}").status_code == 404
+
+
+def test_parameter_presets_reject_invalid_values_and_missing_updates(tmp_path, monkeypatch) -> None:
+    monkeypatch.setenv("ADAPTIVE_AI_MODELS_DIR", str(tmp_path))
+    path = "/simulation/parameter-presets/brain"
+    with TestClient(app) as client:
+        for body in (
+            {"kind": "brain", "display_name": "  ", "parameters": {}},
+            {"kind": "brain", "display_name": "Invalid", "parameters": {"n_steps": 16}},
+            {"kind": "brain", "display_name": "Invalid", "parameters": {"target_kl": 0}},
+            {"kind": "physiology", "display_name": "Wrong library", "parameters": {}},
+        ):
+            assert client.post(path, json=body).status_code == 422
+        assert client.get(path).json() == []
+        assert client.put(f"{path}/{uuid4()}", json={
+            "kind": "brain", "display_name": "Missing", "parameters": {},
+        }).status_code == 404
+        assert client.get("/simulation/parameter-presets/unknown").status_code == 422
+        assert client.delete(f"{path}/not-an-id").status_code == 422
+
+
+def test_parameter_preset_storage_errors_are_explicit(tmp_path, monkeypatch) -> None:
+    monkeypatch.setenv("ADAPTIVE_AI_MODELS_DIR", str(tmp_path))
+    storage = tmp_path / "brain-presets"
+    storage.mkdir()
+    (storage / f"{uuid4()}.json").write_text("{invalid json", encoding="utf-8")
+    with TestClient(app) as client:
+        response = client.get("/simulation/parameter-presets/brain")
+        assert response.status_code == 503
+        assert "Could not read" in response.json()["detail"]
+        assert client.get("/simulation/parameter-presets/physiology").json() == []
 
 
 def test_each_rabbit_can_load_a_compatible_saved_policy(tmp_path, monkeypatch) -> None:

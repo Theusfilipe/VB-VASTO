@@ -1,4 +1,4 @@
-from typing import Literal
+from typing import Annotated, Literal
 from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
@@ -288,6 +288,42 @@ class RabbitPresetRenameRequest(Schema):
     @classmethod
     def strip_display_name(cls, value: object) -> object:
         return value.strip() if isinstance(value, str) else value
+
+
+ParameterPresetKind = Literal["physiology", "brain"]
+
+
+class PhysiologyPresetRequest(RabbitPresetRenameRequest):
+    kind: Literal["physiology"]
+    parameters: RabbitPhysiologyConfigSchema
+
+
+class BrainPresetRequest(RabbitPresetRenameRequest):
+    kind: Literal["brain"]
+    parameters: BrainConfigSchema
+
+    @model_validator(mode="after")
+    def check_complete_parameters(self) -> "BrainPresetRequest":
+        BrainConfigSchema.model_validate(self.parameters.model_dump())
+        return self
+
+
+class PhysiologyPreset(PhysiologyPresetRequest):
+    schema_version: Literal[1] = 1
+    identifier: UUID
+
+
+class BrainPreset(BrainPresetRequest):
+    schema_version: Literal[1] = 1
+    identifier: UUID
+
+
+ParameterPresetRequest = Annotated[
+    PhysiologyPresetRequest | BrainPresetRequest, Field(discriminator="kind"),
+]
+ParameterPreset = Annotated[
+    PhysiologyPreset | BrainPreset, Field(discriminator="kind"),
+]
 
 
 class PolicyCatalog(Schema):
