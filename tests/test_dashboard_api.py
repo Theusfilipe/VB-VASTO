@@ -17,7 +17,7 @@ def test_snapshot_controls_and_shared_websocket_state() -> None:
         assert initial.status_code == 200
         snapshot = initial.json()
         assert snapshot["status"] == "paused"
-        assert snapshot["dimensions"] == {"width": 5, "height": 5}
+        assert snapshot["dimensions"] == {"width": 20, "height": 20}
         assert len(snapshot["agents"]) == 1
         assert snapshot["resources"]
         assert client.get("/simulation/config").json()["physiology"]["metabolism"]["max_energy"] == 36

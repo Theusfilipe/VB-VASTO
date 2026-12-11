@@ -98,8 +98,8 @@ steps per episode. Results can vary by seed and configuration.
 
 ## Simulation and configuration
 
-By default, the world is a 5 × 5 grid with 8 plant cells and a 200-step time
-limit. Reset samples the starting cells and rabbit position using Gymnasium's
+By default, the world is a 20 × 20 grid with 128 plant cells and a 200-step
+time limit. Reset samples the starting cells and rabbit position using Gymnasium's
 seeded random generator. Each step has a 25% chance of one food-spawn event,
 placed uniformly among empty cells. The default food cap equals the initial
 population, preserving the original default ecology; set `max_food` to raise

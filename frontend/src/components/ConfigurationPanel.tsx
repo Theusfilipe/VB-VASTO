@@ -90,9 +90,9 @@ export function EnvironmentSettings({
   const effectiveFoodLimit = draft.max_food
     ?? Math.ceil(draft.width * draft.height * draft.initial_food_density);
   const dimensionPreset = [
-    { name: "small", width: 5, height: 5 },
-    { name: "medium", width: 10, height: 10 },
-    { name: "large", width: 20, height: 20 },
+    { name: "small", width: 10, height: 10 },
+    { name: "medium", width: 20, height: 20 },
+    { name: "large", width: 30, height: 30 },
   ].find((preset) => (
     preset.width === draft.width && preset.height === draft.height
   ))?.name ?? "custom";
@@ -114,9 +114,9 @@ export function EnvironmentSettings({
             <select
               value={dimensionPreset}
               onChange={(event) => {
-                const preset = event.target.value === "small" ? [5, 5]
-                  : event.target.value === "medium" ? [10, 10]
-                    : event.target.value === "large" ? [20, 20] : null;
+                const preset = event.target.value === "small" ? [10, 10]
+                  : event.target.value === "medium" ? [20, 20]
+                    : event.target.value === "large" ? [30, 30] : null;
                 if (preset) {
                   changeEnvironment("width", preset[0]);
                   changeEnvironment("height", preset[1]);
@@ -124,9 +124,9 @@ export function EnvironmentSettings({
               }}
             >
               <option value="custom">Custom dimensions</option>
-              <option value="small">Small · 5 × 5</option>
-              <option value="medium">Medium · 10 × 10</option>
-              <option value="large">Large · 20 × 20</option>
+              <option value="small">Small · 10 × 10</option>
+              <option value="medium">Medium · 20 × 20</option>
+              <option value="large">Large · 30 × 30</option>
             </select>
             <small>Presets only set dimensions; choose custom to edit them independently.</small>
           </label>

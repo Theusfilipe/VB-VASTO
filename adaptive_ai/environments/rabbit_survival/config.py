@@ -34,8 +34,8 @@ def _normalize_hidden_layers(name: str, layers: object) -> tuple[int, ...]:
 
 @dataclass(frozen=True)
 class EnvironmentConfig:
-    width: int = 5
-    height: int = 5
+    width: int = 20
+    height: int = 20
     max_episode_steps: int = 200
     initial_food_density: float = 0.32
     food_spawn_rate: float = 0.25

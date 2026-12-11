@@ -28,8 +28,8 @@ class RewardConfigSchema(Schema):
 
 
 class EnvironmentConfigSchema(Schema):
-    width: int = Field(default=5, ge=1, le=250)
-    height: int = Field(default=5, ge=1, le=250)
+    width: int = Field(default=20, ge=1, le=250)
+    height: int = Field(default=20, ge=1, le=250)
     max_episode_steps: int = Field(default=200, ge=1, le=10_000)
     initial_food_density: float = Field(default=0.32, ge=0, le=1)
     food_spawn_rate: float = Field(default=0.25, ge=0, le=1)

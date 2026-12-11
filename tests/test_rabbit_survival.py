@@ -82,7 +82,9 @@ def test_starvation_and_time_limit_have_distinct_flags() -> None:
 
 
 def test_observation_order_bounds_and_perception() -> None:
-    env = RabbitSurvivalEnv(RabbitSurvivalConfig(resource_density=0))
+    env = RabbitSurvivalEnv(RabbitSurvivalConfig(
+        width=5, height=5, resource_density=0,
+    ))
     env.reset(seed=0)
     env.rabbit.position = (1, 2)
     env.world.plants[(1, 1)] = PlantFiber(position=(1, 1))
