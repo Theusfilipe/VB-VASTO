@@ -1,8 +1,35 @@
 from dataclasses import astuple, dataclass, field, replace
 from math import isfinite
-from typing import Literal
+from typing import Literal, cast
 
 from adaptive_ai.mechanics.metabolism import MetabolismConfig
+
+type PolicyActivation = Literal[
+    "tanh", "relu", "leaky_relu", "elu", "gelu", "silu", "sigmoid", "identity",
+]
+
+POLICY_ACTIVATIONS = frozenset({
+    "tanh", "relu", "leaky_relu", "elu", "gelu", "silu", "sigmoid", "identity",
+})
+MAX_HIDDEN_LAYERS = 8
+MAX_HIDDEN_LAYER_WIDTH = 1_024
+
+
+def _normalize_hidden_layers(name: str, layers: object) -> tuple[int, ...]:
+    if not isinstance(layers, (list, tuple)):
+        raise ValueError(f"{name} hidden layers must be a sequence of neuron counts")
+    normalized = tuple(cast(list[object] | tuple[object, ...], layers))
+    if len(normalized) > MAX_HIDDEN_LAYERS:
+        raise ValueError(f"{name} MLP cannot exceed {MAX_HIDDEN_LAYERS} hidden layers")
+    if any(
+        type(width) is not int or not 1 <= width <= MAX_HIDDEN_LAYER_WIDTH
+        for width in normalized
+    ):
+        raise ValueError(
+            f"{name} hidden-layer widths must be integers in "
+            f"[1, {MAX_HIDDEN_LAYER_WIDTH}]",
+        )
+    return cast(tuple[int, ...], normalized)
 
 
 @dataclass(frozen=True)
@@ -69,6 +96,10 @@ class RabbitPhysiologyConfig:
 @dataclass(frozen=True)
 class BrainConfig:
     perception_radius: int = 1
+    policy_hidden_layers: tuple[int, ...] = (64, 64)
+    value_hidden_layers: tuple[int, ...] = (64, 64)
+    activation_function: PolicyActivation = "tanh"
+    orthogonal_init: bool = True
     learning_rate: float = 3e-4
     gamma: float = 0.995
     n_steps: int = 512
@@ -84,6 +115,21 @@ class BrainConfig:
     def __post_init__(self) -> None:
         if type(self.perception_radius) is not int or not 0 <= self.perception_radius <= 20:
             raise ValueError("Perception radius must be an integer in [0, 20]")
+        object.__setattr__(
+            self, "policy_hidden_layers",
+            _normalize_hidden_layers("Policy", self.policy_hidden_layers),
+        )
+        object.__setattr__(
+            self, "value_hidden_layers",
+            _normalize_hidden_layers("Value", self.value_hidden_layers),
+        )
+        if self.activation_function not in POLICY_ACTIVATIONS:
+            raise ValueError(
+                "Activation function must be one of "
+                f"{sorted(POLICY_ACTIVATIONS)}",
+            )
+        if type(self.orthogonal_init) is not bool:
+            raise ValueError("Orthogonal initialization must be a boolean")
         if type(self.n_steps) is not int or not 2 <= self.n_steps <= 100_000:
             raise ValueError("PPO rollout length must be in [2, 100,000] for advantage normalization")
         if type(self.batch_size) is not int or not 2 <= self.batch_size <= min(self.n_steps, 100_000):

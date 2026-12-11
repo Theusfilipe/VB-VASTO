@@ -499,6 +499,7 @@ class SimulationManager:
                     self._install_policy, candidate[2], candidate[3],
                     model_name, identifier,
                 )
+                self._training_snapshot = None
                 return snapshot
         finally:
             await asyncio.to_thread(candidate_env.close)

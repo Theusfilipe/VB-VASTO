@@ -4,8 +4,9 @@ from pathlib import Path
 from typing import Any
 
 from gymnasium import Env
+from torch import nn
 
-from adaptive_ai.environments.rabbit_survival.config import BrainConfig
+from adaptive_ai.environments.rabbit_survival.config import BrainConfig, PolicyActivation
 from stable_baselines3 import PPO
 from stable_baselines3.common.callbacks import BaseCallback, CallbackList, StopTrainingOnMaxEpisodes
 from stable_baselines3.common.env_checker import check_env as check_sb3
@@ -13,6 +14,28 @@ from stable_baselines3.common.logger import configure
 from stable_baselines3.common.monitor import Monitor
 
 type SnapshotCallback = Callable[[Env, int, list[dict[str, Any]], bool], None]
+
+ACTIVATION_FUNCTIONS: dict[PolicyActivation, type[nn.Module]] = {
+    "tanh": nn.Tanh,
+    "relu": nn.ReLU,
+    "leaky_relu": nn.LeakyReLU,
+    "elu": nn.ELU,
+    "gelu": nn.GELU,
+    "silu": nn.SiLU,
+    "sigmoid": nn.Sigmoid,
+    "identity": nn.Identity,
+}
+
+
+def policy_kwargs(brain: BrainConfig) -> dict[str, Any]:
+    return {
+        "net_arch": {
+            "pi": list(brain.policy_hidden_layers),
+            "vf": list(brain.value_hidden_layers),
+        },
+        "activation_fn": ACTIVATION_FUNCTIONS[brain.activation_function],
+        "ortho_init": brain.orthogonal_init,
+    }
 
 
 class _RolloutOutputs(BaseCallback):
@@ -107,7 +130,7 @@ def train_ppo(
                         ent_coef=brain.ent_coef, n_epochs=brain.n_epochs,
                         gae_lambda=brain.gae_lambda, clip_range=brain.clip_range,
                         vf_coef=brain.vf_coef, max_grad_norm=brain.max_grad_norm,
-                        target_kl=brain.target_kl)
+                        target_kl=brain.target_kl, policy_kwargs=policy_kwargs(brain))
         else:
             model = PPO.load(resume, env=monitored, device="cpu", seed=seed)
         logger = configure(str(output), ["stdout", "csv"])

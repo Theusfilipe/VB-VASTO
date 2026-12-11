@@ -113,6 +113,36 @@ def test_snapshot_is_immutable() -> None:
             raise AssertionError("agent snapshots must be immutable")
 
 
+def test_loading_policy_exits_completed_training_view(tmp_path, monkeypatch) -> None:
+    class CandidateEnvironment:
+        def close(self) -> None:
+            return None
+
+    (tmp_path / "brain.zip").touch()
+    (tmp_path / "config.json").write_text("{}", encoding="utf-8")
+    monkeypatch.setenv("ADAPTIVE_AI_MODELS_DIR", str(tmp_path))
+
+    with TestClient(app) as client:
+        manager = client.app.state.simulation
+        policy = object()
+        monkeypatch.setattr(
+            manager, "_prepare_policy",
+            lambda *_: (CandidateEnvironment(), manager.observation, policy, manager.config),
+        )
+        manager._training_snapshot = manager._snapshot().model_copy(update={
+            "execution_mode": "training",
+            "status": "paused",
+        })
+
+        loaded = client.post("/simulation/policy", json={"model_name": "brain.zip"})
+
+        assert loaded.status_code == 200, loaded.text
+        assert loaded.json()["execution_mode"] == "evaluation"
+        assert client.get("/simulation/state").json()["execution_mode"] == "evaluation"
+        assert manager._training_snapshot is None
+        assert manager.policy is policy
+
+
 def test_brain_inspector_reports_real_activations_without_changing_policy(tmp_path, monkeypatch) -> None:
     pytest.importorskip("stable_baselines3")
     import torch
@@ -439,6 +469,8 @@ def test_ppo_hyperparameters_preserve_loaded_policy_and_validate_partial_updates
         values = {
             "n_epochs": 3, "gae_lambda": 0.9, "clip_range": 0.15,
             "vf_coef": 0.7, "max_grad_norm": 0.8, "target_kl": 0.02,
+            "policy_hidden_layers": [96, 48], "value_hidden_layers": [64],
+            "activation_function": "relu", "orthogonal_init": False,
         }
         updated = client.patch("/simulation/config/brain", json=values)
         assert updated.status_code == 200, updated.text
@@ -451,7 +483,9 @@ def test_ppo_hyperparameters_preserve_loaded_policy_and_validate_partial_updates
             {"n_epochs": 0}, {"n_epochs": 1.5}, {"gae_lambda": 1.1},
             {"clip_range": 0}, {"vf_coef": -1}, {"max_grad_norm": 0},
             {"target_kl": 0}, {"batch_size": 1}, {"n_steps": 1},
-            {"n_steps": 32},
+            {"n_steps": 32}, {"policy_hidden_layers": [0]},
+            {"value_hidden_layers": [1025]}, {"activation_function": "softmax"},
+            {"policy_hidden_layers": [64] * 9},
         ):
             response = client.patch("/simulation/config/brain", json=invalid)
             assert response.status_code == 422, response.text
@@ -931,7 +965,18 @@ def test_preset_rejects_profile_id_that_does_not_match_filename(tmp_path) -> Non
 
 @pytest.mark.parametrize(("kind", "parameters", "updated_parameters"), [
     ("physiology", {"metabolism": {"max_energy": 52}}, {"plant_nutrition": 31}),
-    ("brain", {"perception_radius": 3, "gamma": 0.8}, {"gamma": 0.9}),
+    (
+        "brain",
+        {
+            "perception_radius": 3,
+            "gamma": 0.8,
+            "policy_hidden_layers": [128, 64],
+            "value_hidden_layers": [64],
+            "activation_function": "gelu",
+            "orthogonal_init": False,
+        },
+        {"gamma": 0.9},
+    ),
 ])
 def test_parameter_presets_crud_persist_independently(
     tmp_path, monkeypatch, kind, parameters, updated_parameters,
@@ -996,6 +1041,10 @@ def test_parameter_presets_reject_invalid_values_and_missing_updates(tmp_path, m
             {"kind": "brain", "display_name": "  ", "parameters": {}},
             {"kind": "brain", "display_name": "Invalid", "parameters": {"n_steps": 16}},
             {"kind": "brain", "display_name": "Invalid", "parameters": {"target_kl": 0}},
+            {
+                "kind": "brain", "display_name": "Invalid",
+                "parameters": {"activation_function": "softmax"},
+            },
             {"kind": "physiology", "display_name": "Wrong library", "parameters": {}},
         ):
             assert client.post(path, json=body).status_code == 422

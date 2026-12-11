@@ -3,6 +3,56 @@
 import { NumberField } from "@/components/ConfigurationPanel";
 import type { BrainConfig, RabbitPhysiologyConfig } from "@/lib/types";
 
+function HiddenLayersField({
+  label,
+  value,
+  help,
+  onChange,
+}: {
+  label: string;
+  value: number[];
+  help: string;
+  onChange: (value: number[]) => void;
+}) {
+  function updateLayer(index: number, width: number) {
+    onChange(value.map((current, currentIndex) => currentIndex === index ? width : current));
+  }
+
+  return (
+    <div className="config-field architecture-field">
+      <span>{label}</span>
+      <div className="architecture-layer-list">
+        {value.length === 0
+          ? <p className="architecture-empty">No hidden layers · observations connect directly to the output.</p>
+          : value.map((width, index) => (
+            <div className="architecture-layer" key={`${label}-${index}`}>
+              <span>Layer {index + 1}</span>
+              <input
+                type="number"
+                min={1}
+                max={1024}
+                value={width}
+                aria-label={`${label}, layer ${index + 1} width`}
+                onChange={(event) => updateLayer(index, Number(event.target.value))}
+              />
+              <button type="button" className="button button-outline"
+                aria-label={`Remove ${label.toLowerCase()} layer ${index + 1}`}
+                onClick={() => onChange(value.filter((_, currentIndex) => currentIndex !== index))}>
+                Remove
+              </button>
+            </div>
+          ))}
+      </div>
+      <button type="button" className="button button-outline architecture-add"
+        disabled={value.length >= 8}
+        onClick={() => onChange([...value, value.at(-1) ?? 64])}>
+        + Add hidden layer
+      </button>
+      <small>{help}</small>
+    </div>
+  );
+}
+
 export function PhysiologyFields({ value, onChange }: {
   value: RabbitPhysiologyConfig;
   onChange: (value: RabbitPhysiologyConfig) => void;
@@ -49,7 +99,56 @@ export function BrainFields({ value, onChange }: {
   }
   return (
     <>
-      <p className="config-scope">Perception radius applies to a rabbit immediately. PPO parameters affect new training runs, not a loaded policy&apos;s learned weights or optimizer state.</p>
+      <h3 className="config-group-heading">MLP policy architecture</h3>
+      <p className="config-scope">Configure separate actor and critic networks. These settings affect newly trained policies only; a loaded policy keeps the architecture stored in its checkpoint.</p>
+      <div className="config-fields architecture-fields">
+        <HiddenLayersField
+          label="Actor hidden layers (policy)"
+          value={value.policy_hidden_layers}
+          help="Enter the neuron width for each hidden layer. Up to 8 layers; remove them all for a direct observations-to-actions network."
+          onChange={(layers) => change("policy_hidden_layers", layers)}
+        />
+        <HiddenLayersField
+          label="Critic hidden layers (value)"
+          value={value.value_hidden_layers}
+          help="Enter the neuron width for each hidden layer. Up to 8 layers; remove them all for a direct observations-to-value network."
+          onChange={(layers) => change("value_hidden_layers", layers)}
+        />
+        <label className="config-field">
+          <span>Activation function</span>
+          <select value={value.activation_function}
+            onChange={(event) => change(
+              "activation_function",
+              event.target.value as BrainConfig["activation_function"],
+            )}>
+            <option value="tanh">Tanh</option>
+            <option value="relu">ReLU</option>
+            <option value="leaky_relu">Leaky ReLU</option>
+            <option value="elu">ELU</option>
+            <option value="gelu">GELU</option>
+            <option value="silu">SiLU</option>
+            <option value="sigmoid">Sigmoid</option>
+            <option value="identity">Linear / identity</option>
+          </select>
+          <small>Applied after every hidden layer in both the actor and critic MLPs.</small>
+        </label>
+        <label className="config-field architecture-toggle">
+          <span>Orthogonal initialization</span>
+          <span className="architecture-checkbox">
+            <input type="checkbox" checked={value.orthogonal_init}
+              onChange={(event) => change("orthogonal_init", event.target.checked)} />
+            Initialize weights orthogonally
+          </span>
+          <small>Stable Baselines3 default; improves scale consistency at the start of training.</small>
+        </label>
+        <div className="config-field architecture-summary">
+          <span>Policy outputs</span>
+          <b>Actor → 8 action logits · Critic → 1 value</b>
+          <small>Observation inputs and output sizes remain fixed by the environment.</small>
+        </div>
+      </div>
+      <h3 className="config-group-heading">Observation &amp; PPO optimization</h3>
+      <p className="config-scope">Perception radius applies to a rabbit immediately. Optimization parameters affect new training runs, not a loaded policy&apos;s learned weights or optimizer state.</p>
       <div className="config-fields">
         <NumberField label="Perception radius (cells)" value={value.perception_radius} min={0} max={20} help={`Manhattan distance of plant cells included in the observation (${8 + 2 * value.perception_radius * (value.perception_radius + 1)} inputs).`} onChange={(next) => change("perception_radius", next)} />
         <NumberField label="Learning rate" value={value.learning_rate} min={0.000001} max={1} step={0.000001} help="Optimizer step size; larger values learn faster but can destabilize training." onChange={(next) => change("learning_rate", next)} />
@@ -70,10 +169,6 @@ export function BrainFields({ value, onChange }: {
           />
           <small>Stops optimization early when approximate KL exceeds 1.5 times this target. Blank disables the limit.</small>
         </label>
-        <div className="config-field">
-          <span>Policy architecture</span><b>PPO · MLP · 8 fixed actions</b>
-          <small>Action definitions remain fixed to preserve policy compatibility.</small>
-        </div>
       </div>
       <p className="config-scope">Hyperparameters alone do not guarantee food-seeking behavior. Compare newly trained policies across multiple seeds.</p>
     </>

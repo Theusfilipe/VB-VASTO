@@ -4,7 +4,8 @@ import { useEffect, useRef, useState } from "react";
 import type { ReactNode } from "react";
 import { apiRequest as request } from "@/lib/api";
 import type {
-  AgentSnapshot, PhysiologyPreset, RabbitProfile, SimulationConfig, SimulationSnapshot,
+  AgentSnapshot, BrainPreset, PhysiologyPreset, RabbitProfile, SimulationConfig,
+  SimulationSnapshot,
 } from "@/lib/types";
 
 type Props = {
@@ -13,6 +14,7 @@ type Props = {
   presets: RabbitProfile[];
   hasUnsavedConfig: boolean;
   configLocked: boolean;
+  configurationMode: "simulation" | "training";
   policyControls: ReactNode;
   onSelect: (identifier: string) => void;
   onSnapshot: (snapshot: SimulationSnapshot, selectedId?: string) => void;
@@ -26,6 +28,7 @@ export function RabbitManagementPanel({
   presets,
   hasUnsavedConfig,
   configLocked,
+  configurationMode,
   policyControls,
   onSelect,
   onSnapshot,
@@ -38,6 +41,9 @@ export function RabbitManagementPanel({
   const [defaultRabbitName, setDefaultRabbitName] = useState("");
   const [physiologySelections, setPhysiologySelections] = useState<Record<string, string>>({});
   const [physiologyPresets, setPhysiologyPresets] = useState<PhysiologyPreset[]>([]);
+  const [brainSelections, setBrainSelections] = useState<Record<string, string>>({});
+  const [brainPresets, setBrainPresets] = useState<BrainPreset[]>([]);
+  const [brainPresetError, setBrainPresetError] = useState<string | null>(null);
   const [rabbitNames, setRabbitNames] = useState<Record<string, string>>({});
   const [pending, setPending] = useState(false);
   const [dialogError, setDialogError] = useState<string | null>(null);
@@ -48,6 +54,7 @@ export function RabbitManagementPanel({
   const selectedPreset = presets.find((preset) => preset.identifier === presetId);
   const rabbitName = newRabbitName ?? selectedPreset?.display_name ?? defaultRabbitName;
   const physiologyPresetId = selectedId ? physiologySelections[selectedId] ?? "" : "";
+  const brainPresetId = selectedId ? brainSelections[selectedId] ?? "" : "";
   const activeName = selectedId
     ? rabbitNames[selectedId] ?? selected?.display_name ?? ""
     : "";
@@ -75,6 +82,21 @@ export function RabbitManagementPanel({
     return () => { active = false; };
   }, [onError]);
 
+  useEffect(() => {
+    let active = true;
+    void request<BrainPreset[]>("/simulation/parameter-presets/brain").then((next) => {
+      if (active) {
+        setBrainPresets(next);
+        setBrainPresetError(null);
+      }
+    }).catch((reason: unknown) => {
+      if (active) {
+        setBrainPresetError(reason instanceof Error ? reason.message : "Could not load brain presets.");
+      }
+    });
+    return () => { active = false; };
+  }, []);
+
   async function run(operation: () => Promise<void>, inDialog = false) {
     setPending(true);
     onError(null);
@@ -97,6 +119,22 @@ export function RabbitManagementPanel({
     setDefaultRabbitName(`Rabbit ${rabbits.length + 1}`);
     setDialogError(null);
     addDialog.current?.showModal();
+  }
+
+  async function applyBrainPreset(preset: BrainPreset) {
+    if (!selected) return;
+    const unloadPolicy = selected.policy_loaded
+      && selected.perception_radius !== preset.parameters.perception_radius;
+    if (unloadPolicy && !window.confirm(
+      `Changing perception radius unloads ${selected.display_name}'s policy. Its saved checkpoint will not be deleted. Apply "${preset.display_name}"?`,
+    )) return;
+    await request<SimulationConfig>(
+      `/simulation/config/brain?rabbit_id=${encodeURIComponent(selected.identifier)}${unloadPolicy ? "&unload_policy=true" : ""}`,
+      "PATCH", preset.parameters,
+    );
+    setBrainSelections((current) => ({ ...current, [selected.identifier]: preset.identifier }));
+    await refreshSnapshot(selected.identifier);
+    setNotice(`Applied ${preset.display_name} to ${selected.display_name}${unloadPolicy ? " and unloaded its policy" : ""}.`);
   }
 
   return (
@@ -157,7 +195,43 @@ export function RabbitManagementPanel({
           </div>
         </div>
       )}
-      {policyControls}
+      {configurationMode === "training" ? (
+        <section className="control-section rabbit-policy-controls"
+          aria-labelledby="rabbit-brain-preset-heading">
+          <h3 id="rabbit-brain-preset-heading">
+            Saved brain &amp; training preset for {selected?.display_name ?? "rabbit"}
+          </h3>
+          <div className="control-row">
+            <select className="action-select policy-select"
+              aria-label={`Saved brain and training preset for ${selected?.display_name ?? "rabbit"}`}
+              value={brainPresetId}
+              disabled={pending || configLocked || !selected || brainPresets.length === 0}
+              title={configLocked ? "Return to simulation before applying rabbit settings." : undefined}
+              onChange={(event) => {
+                const preset = brainPresets.find((item) => item.identifier === event.target.value);
+                if (preset) void run(() => applyBrainPreset(preset));
+              }}>
+              <option value="" disabled>Select a saved brain preset</option>
+              {brainPresets.map((preset) => (
+                <option key={preset.identifier} value={preset.identifier}>
+                  {preset.display_name}
+                </option>
+              ))}
+            </select>
+            <button type="button" className="button button-outline" disabled={pending || configLocked}
+              onClick={() => void run(async () => {
+                setBrainPresets(
+                  await request<BrainPreset[]>("/simulation/parameter-presets/brain"),
+                );
+                setBrainPresetError(null);
+              })}>Refresh presets</button>
+          </div>
+          <p>Choosing a preset applies its brain and PPO training parameters to the selected rabbit. Physiology remains unchanged. A different perception radius unloads an assigned policy after confirmation.</p>
+          {brainPresetError && <p role="status">{brainPresetError}</p>}
+          {!brainPresetError && brainPresets.length === 0 && <p>No saved brain presets found. Create them in the Brain &amp; training page, then refresh.</p>}
+          {configLocked && <p>Return to the simulation before changing the selected rabbit&apos;s training parameters.</p>}
+        </section>
+      ) : policyControls}
       <div className="rabbit-presets">
           <label className="config-field">
             <span>Saved physiology presets</span>

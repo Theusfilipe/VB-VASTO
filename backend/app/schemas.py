@@ -61,6 +61,18 @@ class RabbitPhysiologyConfigSchema(Schema):
 
 class BrainConfigSchema(Schema):
     perception_radius: int = Field(default=1, ge=0, le=20)
+    policy_hidden_layers: Annotated[
+        tuple[Annotated[int, Field(ge=1, le=1_024)], ...],
+        Field(max_length=8),
+    ] = (64, 64)
+    value_hidden_layers: Annotated[
+        tuple[Annotated[int, Field(ge=1, le=1_024)], ...],
+        Field(max_length=8),
+    ] = (64, 64)
+    activation_function: Literal[
+        "tanh", "relu", "leaky_relu", "elu", "gelu", "silu", "sigmoid", "identity",
+    ] = "tanh"
+    orthogonal_init: bool = True
     learning_rate: float = Field(default=3e-4, gt=0, le=1)
     gamma: float = Field(default=0.995, ge=0, le=1)
     n_steps: int = Field(default=512, ge=2, le=100_000)

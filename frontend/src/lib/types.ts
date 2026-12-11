@@ -135,6 +135,18 @@ export type RabbitPhysiologyConfig = {
 
 export type BrainConfig = {
   perception_radius: number;
+  policy_hidden_layers: number[];
+  value_hidden_layers: number[];
+  activation_function:
+    | "tanh"
+    | "relu"
+    | "leaky_relu"
+    | "elu"
+    | "gelu"
+    | "silu"
+    | "sigmoid"
+    | "identity";
+  orthogonal_init: boolean;
   learning_rate: number;
   gamma: number;
   n_steps: number;
@@ -169,6 +181,7 @@ export type ParameterPreset = ParameterPresetData & {
   identifier: string;
 };
 export type PhysiologyPreset = Extract<ParameterPreset, { kind: "physiology" }>;
+export type BrainPreset = Extract<ParameterPreset, { kind: "brain" }>;
 
 export type PolicyCatalog = {
   configured: boolean;

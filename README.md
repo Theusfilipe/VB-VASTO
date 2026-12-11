@@ -129,6 +129,10 @@ use their defaults. For example:
   },
   "brain": {
     "perception_radius": 2,
+    "policy_hidden_layers": [128, 64],
+    "value_hidden_layers": [64, 64],
+    "activation_function": "relu",
+    "orthogonal_init": true,
     "learning_rate": 0.0003,
     "gamma": 0.995,
     "n_steps": 512,
@@ -145,15 +149,23 @@ use their defaults. For example:
 }
 ```
 
-In the **Brain & training** tab, choose the target rabbit and apply PPO
-hyperparameters before starting a new training session. These values are saved in the run's
-`config.json` and used to construct PPO. Existing checkpoints are not modified;
-CLI resume retains the checkpoint's optimizer and hyperparameters.
+In the **Brain & training** tab, choose the target rabbit and configure the
+actor and critic MLPs as well as PPO hyperparameters before starting a new
+training session. Hidden-layer arrays define both layer count and neuron width;
+an empty array removes hidden layers. Supported activations are `tanh`, `relu`,
+`leaky_relu`, `elu`, `gelu`, `silu`, `sigmoid`, and `identity`. These values
+are saved in the run's `config.json` and used to construct PPO. Existing
+checkpoints are not modified; CLI resume retains the checkpoint's architecture,
+optimizer, and hyperparameters.
 Rollout length and batch size must both be at least 2 for advantage normalization,
 and batch size cannot exceed rollout length (a divisor is recommended).
 
 | Setting | Effect |
 | --- | --- |
+| `policy_hidden_layers` | Actor/action MLP hidden-layer widths |
+| `value_hidden_layers` | Critic/value MLP hidden-layer widths |
+| `activation_function` | Activation used after every hidden layer in both MLPs |
+| `orthogonal_init` | Use Stable Baselines3 orthogonal weight initialization |
 | `learning_rate` | Optimizer step size |
 | `gamma` | Discount for future rewards |
 | `n_steps`, `batch_size` | Experience collected per update and optimization batch size |

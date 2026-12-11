@@ -461,6 +461,7 @@ export function Dashboard() {
         presets={presets}
         hasUnsavedConfig={environmentDirty}
         configLocked={liveTraining}
+        configurationMode={activeExecutionTab}
         policyControls={
           <section className="control-section rabbit-policy-controls" aria-labelledby="rabbit-policy-heading">
             <h3 id="rabbit-policy-heading">Saved policy for {selected?.display_name ?? "rabbit"}</h3>

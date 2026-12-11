@@ -136,6 +136,19 @@ h2 { margin: 0; font-size: 15px; font-weight: 600; letter-spacing: -.2px; }
 .config-field b { min-height: 32px; display: flex; align-items: center; color: #4a574d; font-size: 10px; }
 .config-field small { color: #909a92; font-size: 9px; line-height: 1.4; }
 .config-actions { display: flex; flex-wrap: wrap; gap: 7px; padding-top: 13px; }
+.config-group-heading { margin: 20px 0 0; color: #4a574d; font-size: 12px; }
+.architecture-fields { grid-template-columns: repeat(2, minmax(0, 1fr)); margin-bottom: 8px; }
+.architecture-field { grid-row: span 2; }
+.architecture-layer-list { display: grid; gap: 6px; }
+.architecture-layer { display: grid; grid-template-columns: 52px minmax(0, 1fr) auto; align-items: center; gap: 6px; }
+.architecture-layer > span { color: #728076; font-size: 9px; }
+.architecture-layer input { min-width: 0; }
+.architecture-layer .button { min-height: 32px; padding: 0 8px; }
+.architecture-add { justify-self: start; }
+.architecture-empty { margin: 2px 0 6px; color: #728076; font-size: 10px; line-height: 1.4; }
+.architecture-checkbox { min-height: 32px; display: flex; align-items: center; gap: 7px; color: #4a574d; font-size: 10px; }
+.config-field .architecture-checkbox input { width: auto; height: auto; }
+.architecture-summary b { min-height: 32px; line-height: 1.5; }
 .rabbit-management { margin-top: 16px; padding: 19px 21px 16px; }
 .rabbit-policy-controls { margin-top: 15px; padding: 14px 0 0; border: 0; border-top: 1px solid #f0f2ef; border-radius: 0; }
 .rabbit-roster { min-width: 0; display: flex; flex-wrap: wrap; align-items: stretch; gap: 8px; margin-top: 13px; }
@@ -284,6 +297,8 @@ h2 { margin: 0; font-size: 15px; font-weight: 600; letter-spacing: -.2px; }
   .world-legend { flex-wrap: wrap; gap: 11px 15px; padding: 7px 0; }
   .metrics-grid { grid-template-columns: 1fr; }
   .config-fields { grid-template-columns: 1fr; }
+  .architecture-fields { grid-template-columns: 1fr; }
+  .architecture-field { grid-row: auto; }
   .preset-layout { grid-template-columns: minmax(0, 1fr); }
   .preset-library, .preset-editor { padding: 16px; }
   .rabbit-management-fields, .rabbit-presets { grid-template-columns: 1fr; }

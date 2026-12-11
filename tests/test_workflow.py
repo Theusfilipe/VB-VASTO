@@ -69,9 +69,11 @@ def test_invalid_config_fails_at_load(tmp_path: Path) -> None:
 @pytest.mark.parametrize("changes", [
     {"n_epochs": 0}, {"gae_lambda": float("nan")}, {"clip_range": 0},
     {"vf_coef": -1}, {"max_grad_norm": float("inf")}, {"target_kl": 0},
-    {"batch_size": 1}, {"n_steps": 1},
+    {"batch_size": 1}, {"n_steps": 1}, {"policy_hidden_layers": (0,)},
+    {"value_hidden_layers": (1_025,)}, {"policy_hidden_layers": (32,) * 9},
+    {"activation_function": "softmax"}, {"orthogonal_init": 1},
 ])
-def test_invalid_ppo_hyperparameters_are_rejected(changes: dict[str, float]) -> None:
+def test_invalid_ppo_hyperparameters_are_rejected(changes: dict[str, object]) -> None:
     from dataclasses import replace
 
     with pytest.raises(ValueError):
@@ -126,6 +128,8 @@ def test_train_evaluate_and_resume(tmp_path: Path) -> None:
         perception_radius=2, learning_rate=0.0002, gamma=0.98,
         n_epochs=2, gae_lambda=0.9, clip_range=0.15, ent_coef=0.03,
         vf_coef=0.7, max_grad_norm=0.8, target_kl=0.04,
+        policy_hidden_layers=(48, 24), value_hidden_layers=(32,),
+        activation_function="relu", orthogonal_init=False,
     )
     config = RabbitSurvivalConfig(max_episode_steps=1, brain=brain)
     source = tmp_path / "custom.json"
@@ -154,6 +158,9 @@ def test_train_evaluate_and_resume(tmp_path: Path) -> None:
     ):
         assert getattr(model, name) == getattr(brain, name)
     assert model.clip_range(1) == brain.clip_range
+    assert model.policy.net_arch == {"pi": [48, 24], "vf": [32]}
+    assert model.policy.activation_fn.__name__ == "ReLU"
+    assert model.policy.ortho_init is False
     before = checkpoint.read_bytes()
     evaluation = run("evaluate.py", checkpoint, "--episodes", "2")
     assert "4294967296" in evaluation and "4294967297" in evaluation
@@ -168,3 +175,4 @@ def test_train_evaluate_and_resume(tmp_path: Path) -> None:
     assert resumed_model.n_epochs == brain.n_epochs
     assert resumed_model.target_kl == brain.target_kl
     assert resumed_model.clip_range(1) == brain.clip_range
+    assert resumed_model.policy.net_arch == {"pi": [48, 24], "vf": [32]}
